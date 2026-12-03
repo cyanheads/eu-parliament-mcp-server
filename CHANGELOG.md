@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-03 · ⚠️ Breaking
+
+Find scheduled plenary agenda points by procedure and narrow speech and MEP declaration searches.
+
 ## [0.2.4](changelog/0.2.x/0.2.4.md) — 2026-11-25
 
 Agenda items, vote breakdowns by group and country, and MEP conflict-of-interest declarations; non-keyword speech reads cap at 400 rows; reissued document files and multi-title records answer; shorter tool descriptions.

@@ -1,6 +1,6 @@
 # eu-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 11:36:15
+Generated on: 2026-12-03 12:19:59
 
 ```text
 eu-parliament-mcp-server/
@@ -26,6 +26,7 @@ eu-parliament-mcp-server/
 ├── changelog/
 │   ├── 0.1.x/
 │   ├── 0.2.x/
+│   ├── 0.3.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
