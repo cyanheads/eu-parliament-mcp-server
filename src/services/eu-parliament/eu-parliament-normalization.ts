@@ -16,6 +16,7 @@ import type {
   RawMep,
   RawParticipation,
   RawProcedure,
+  RawProcedureAgenda,
   RawQuestion,
   RawSpeech,
   RawVoteItem,
@@ -189,8 +190,26 @@ function toArray<T>(value: T | T[] | undefined): T[] {
 function references(value: Reference | Reference[] | undefined): string[] {
   return toArray(value).map((item) => (typeof item === 'string' ? item : item.id));
 }
-function canonicalIds(value: Reference | Reference[] | undefined, noun: Noun): string[] {
-  return references(value).map((id) => canonicalId(id, noun));
+type LinkedNoun = 'document' | 'person' | 'activity';
+function linkedId(value: string, noun: LinkedNoun, record: string, notices: string[]) {
+  const id = parsedId(withoutPrefixes(value, noun), noun);
+  if (id === undefined)
+    notices.push(
+      `Parliament published a malformed ${noun} reference ${JSON.stringify(value)} on ${record}; the reference was omitted.`,
+    );
+  return id;
+}
+/** Normalize published links in source order, with a notice for each unresolvable identifier. */
+export function linkedIds(
+  value: Reference | Reference[] | undefined,
+  noun: LinkedNoun,
+  record: string,
+  notices: string[],
+): string[] {
+  return references(value).flatMap((reference) => {
+    const id = linkedId(reference, noun, record, notices);
+    return id === undefined ? [] : [id];
+  });
 }
 const skippedProcedures =
   'Parliament publishes procedure references that are not procedure identifiers (YYYY-NNNN), so no procedure ID is returned for them: ';
@@ -364,7 +383,7 @@ function normalizeCapacity(raw: RawDeclarationParticipation, record: string, not
   const capacity = raw.inCapacityOf;
   const [procedure_id] = procedureIds(capacity?.capacityActivity, record, notices);
   return {
-    person_ids: canonicalIds(raw.had_participant_person, 'person'),
+    person_ids: linkedIds(raw.had_participant_person, 'person', record, notices),
     ...field('role', capacity?.capacityRole),
     ...field('organization_id', capacity?.capacityOrganization),
     ...field('procedure_id', procedure_id),
@@ -392,7 +411,7 @@ export function declarationRelations(
   notices: string[],
 ) {
   const versions = (relation: typeof raw.previousVersion) =>
-    relation === undefined ? undefined : canonicalIds(relation, 'document');
+    relation === undefined ? undefined : linkedIds(relation, 'document', record, notices);
   return {
     ...field(
       'capacities',
@@ -454,9 +473,9 @@ export function normalizeDocument(
         ...(family.procedure_ids ?? []),
       ]),
     ],
-    parent_document_ids: canonicalIds(raw.is_part_of, 'document'),
-    adopted_document_ids: canonicalIds(raw.adopts, 'document'),
-    based_on_document_ids: canonicalIds(raw.based_on, 'document'),
+    parent_document_ids: linkedIds(raw.is_part_of, 'document', summary.document_id, notices),
+    adopted_document_ids: linkedIds(raw.adopts, 'document', summary.document_id, notices),
+    based_on_document_ids: linkedIds(raw.based_on, 'document', summary.document_id, notices),
     ...field('public_register_ref', raw.notation_publicRegister),
     ...field('awareness_of_conflict', raw.awarenessOfConflict),
     ...field('conflict_description', raw.conflictDescription),
@@ -470,20 +489,20 @@ const languageAuthority = 'http://publications.europa.eu/resource/authority/lang
 /** ISO 639-1 codes of the 24 EU languages, keyed by Parliament's language authority code. */
 const isoLanguages = new Map([
   ['BUL', 'bg'],
+  ['SPA', 'es'],
   ['CES', 'cs'],
   ['DAN', 'da'],
   ['DEU', 'de'],
+  ['EST', 'et'],
   ['ELL', 'el'],
   ['ENG', 'en'],
-  ['EST', 'et'],
-  ['FIN', 'fi'],
   ['FRA', 'fr'],
   ['GLE', 'ga'],
   ['HRV', 'hr'],
-  ['HUN', 'hu'],
   ['ITA', 'it'],
   ['LAV', 'lv'],
   ['LIT', 'lt'],
+  ['HUN', 'hu'],
   ['MLT', 'mt'],
   ['NLD', 'nl'],
   ['POL', 'pl'],
@@ -491,9 +510,11 @@ const isoLanguages = new Map([
   ['RON', 'ro'],
   ['SLK', 'sk'],
   ['SLV', 'sl'],
-  ['SPA', 'es'],
+  ['FIN', 'fi'],
   ['SWE', 'sv'],
 ]);
+/** ISO 639-1 codes in the order advertised for Parliament's language filters. */
+export const languageCodes: readonly string[] = [...isoLanguages.values()];
 /**
  * Published `originalLanguage` values (`…/authority/language/ITA`) as ISO 639-1 codes in published
  * order; a value outside the 24-language table is passed through verbatim.
@@ -530,15 +551,24 @@ export function normalizeQuestion(raw: RawQuestion, language: string, notices: s
       .flatMap((participation) => references(participation.had_participant_organization)),
     original_languages: originalLanguages(raw.originalLanguage),
     links: document.links,
-    answers: (raw.inverse_answers_to ?? []).map((answer) =>
-      typeof answer === 'string'
-        ? { document_id: canonicalId(answer, 'document'), links: [] }
-        : {
-            document_id: canonicalId(answer.identifier ?? answer.id, 'document'),
-            ...field('date', answer.document_date),
-            links: documentLinks(answer, language, notices),
-          },
-    ),
+    answers: (raw.inverse_answers_to ?? []).flatMap((answer) => {
+      const document_id = linkedId(
+        typeof answer === 'string' ? answer : (answer.identifier ?? answer.id),
+        'document',
+        document.document_id,
+        notices,
+      );
+      if (document_id === undefined) return [];
+      return [
+        typeof answer === 'string'
+          ? { document_id, links: [] }
+          : {
+              document_id,
+              ...field('date', answer.document_date),
+              links: documentLinks(answer, language, notices),
+            },
+      ];
+    }),
     source_url: document.source_url,
   };
 }
@@ -557,20 +587,42 @@ export function normalizeMep(raw: RawMep) {
 export function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
+type TimelineRow = { date?: string } & ({ id: string } | { agenda_item_id: string });
 /** Dated records ascending, undated after them, then by id, then by the whole record: a total order. */
-function timelineOrder(a: { id: string; date?: string }, b: { id: string; date?: string }): number {
+function timelineOrder(a: TimelineRow, b: TimelineRow): number {
   return (
     Number(a.date === undefined) - Number(b.date === undefined) ||
     compareText(a.date ?? '', b.date ?? '') ||
-    compareText(a.id, b.id) ||
+    compareText('id' in a ? a.id : a.agenda_item_id, 'id' in b ? b.id : b.agenda_item_id) ||
     compareText(JSON.stringify(a), JSON.stringify(b))
   );
 }
+/** Procedure-side agenda entries are ordered independently of the event timeline. */
+export function procedureAgendaItems(rows: RawProcedureAgenda, notices: string[]) {
+  return rows
+    .map((item) => {
+      const agenda_item_id = activityId(item);
+      return {
+        agenda_item_id,
+        ...field('date', item.activity_date),
+        ...field('activity_type', item.had_activity_type),
+        ...field('agenda_point', item.notation_agendaPoint),
+        ...field('stage', item.occured_at_stage),
+        document_ids: linkedIds(
+          item.documented_by_a_realization_of,
+          'document',
+          agenda_item_id,
+          notices,
+        ).toSorted(),
+      };
+    })
+    .toSorted(timelineOrder);
+}
 /** Historical participation fields are never joined to current membership. */
-function normalizeParticipant(raw: RawParticipation) {
+function normalizeParticipant(raw: RawParticipation, notices: string[]) {
   return {
     id: raw.id,
-    person_ids: canonicalIds(raw.had_participant_person, 'person').toSorted(),
+    person_ids: linkedIds(raw.had_participant_person, 'person', raw.id, notices).toSorted(),
     organization_ids: references(raw.had_participant_organization).toSorted(),
     ...field('role', raw.participation_role),
     ...field('date', raw.activity_date),
@@ -586,39 +638,45 @@ function normalizeParticipant(raw: RawParticipation) {
  * into a total order before its snapshot is hashed and sliced.
  */
 export function normalizeProcedure(raw: RawProcedure, language: string, notices: string[]) {
+  const procedure_id = raw.process_id ?? canonicalId(raw.id, 'procedure');
   const events = (raw.consists_of ?? [])
-    .map((event) => ({
-      id: activityId(event),
-      ...field('date', event.activity_date),
-      ...field('activity_type', event.had_activity_type),
-      ...field('stage', event.occured_at_stage),
-      document_ids: [
-        ...new Set(
-          [
-            event.decided_on_a_realization_of,
-            event.based_on_a_realization_of,
-            event.recorded_in_a_realization_of,
-            event.created_a_realization_of,
-            event.documented_by_a_realization_of,
-          ].flatMap((relation) => canonicalIds(relation, 'document')),
-        ),
-      ].toSorted(),
-      sitting_ids: canonicalIds(event.was_scheduled_in, 'activity').toSorted(),
-    }))
+    .map((event) => {
+      const id = activityId(event);
+      return {
+        id,
+        ...field('date', event.activity_date),
+        ...field('activity_type', event.had_activity_type),
+        ...field('stage', event.occured_at_stage),
+        document_ids: [
+          ...new Set(
+            [
+              event.decided_on_a_realization_of,
+              event.based_on_a_realization_of,
+              event.recorded_in_a_realization_of,
+              event.created_a_realization_of,
+              event.documented_by_a_realization_of,
+            ].flatMap((relation) => linkedIds(relation, 'document', id, notices)),
+          ),
+        ].toSorted(),
+        sitting_ids: linkedIds(event.was_scheduled_in, 'activity', id, notices).toSorted(),
+      };
+    })
     .toSorted(timelineOrder);
   const ids = new Set([
-    ...canonicalIds(raw.created_a_realization_of, 'document'),
+    ...linkedIds(raw.created_a_realization_of, 'document', procedure_id, notices),
     ...events.flatMap((event) => event.document_ids),
   ]);
   return {
-    procedure_id: raw.process_id ?? canonicalId(raw.id, 'procedure'),
+    procedure_id,
     ...field('reference', raw.label),
     ...field('title', localized(raw.process_title, language, notices)),
     ...field('process_type', raw.process_type),
     ...field('stage', raw.current_stage),
     source_url: sourceUrl(raw.id),
     events,
-    participants: toArray(raw.had_participation).map(normalizeParticipant).toSorted(timelineOrder),
+    participants: toArray(raw.had_participation)
+      .map((participant) => normalizeParticipant(participant, notices))
+      .toSorted(timelineOrder),
     documents: [...ids].toSorted().map((document_id) => ({
       document_id,
       source_url: sourceUrl(`eli/dl/doc/${document_id}`),
@@ -891,8 +949,9 @@ export function normalizeSpeech(
   );
   const spoken = text && fragments.length > 0 ? fragmentText(fragments.join('')) : undefined;
   const label = raw.activity_label?.[language];
+  const speech_id = activityId(raw);
   return {
-    speech_id: activityId(raw),
+    speech_id,
     ...field('date', raw.activity_date),
     ...field('start_time', raw.activity_start_date),
     ...field('end_time', raw.activity_end_date),
@@ -906,10 +965,10 @@ export function normalizeSpeech(
     ),
     ...field('activity_type', raw.had_activity_type),
     participants: toArray(raw.had_participation).map((part) => ({
-      person_ids: canonicalIds(part.had_participant_person, 'person'),
+      person_ids: linkedIds(part.had_participant_person, 'person', part.id, notices),
       ...field('role', part.participation_role),
     })),
-    document_ids: canonicalIds(raw.recorded_in_a_realization_of, 'document'),
+    document_ids: linkedIds(raw.recorded_in_a_realization_of, 'document', speech_id, notices),
     original_languages: recordings.flatMap((recording) =>
       originalLanguages(recording.originalLanguage),
     ),
@@ -953,9 +1012,18 @@ export function unnamedVotersNotice(
     : undefined;
 }
 /** Retains unavailable arrays separately from published empty arrays; entries naming no person drop out. */
-export function decisionVoters(raw: RawDecision, position: VoterPosition): string[] | undefined {
-  return raw[`had_voter_${position}`]?.flatMap((id) =>
-    unnamedVoter(id) ? [] : [canonicalId(id, 'person')],
+export function decisionVoters(
+  raw: RawDecision,
+  position: VoterPosition,
+  notices: string[],
+): string[] | undefined {
+  const voters = raw[`had_voter_${position}`];
+  if (voters === undefined) return undefined;
+  return linkedIds(
+    voters.filter((voter) => !unnamedVoter(voter)),
+    'person',
+    activityId(raw),
+    notices,
   );
 }
 /** The positions a breakdown tallies; intended corrections stay out. */
@@ -965,9 +1033,9 @@ type Tally = Record<RecordedPosition, number>;
 /** Named voters of each recorded position. */
 export type RecordedVoters = Record<RecordedPosition, string[]>;
 /** Named recorded voters, or undefined unless all three recorded arrays are published. */
-export function recordedVoters(raw: RawDecision): RecordedVoters | undefined {
+export function recordedVoters(raw: RawDecision, notices: string[]): RecordedVoters | undefined {
   const [favor, against, abstention] = recordedPositions.map((position) =>
-    decisionVoters(raw, position),
+    decisionVoters(raw, position, notices),
   );
   return favor && against && abstention ? { favor, against, abstention } : undefined;
 }
@@ -1027,13 +1095,24 @@ export function normalizeDecisionSummary(
 ) {
   const unnamed = unnamedVotersNotice(raw);
   if (unnamed !== undefined) notices.push(unnamed);
-  return {
-    decision_id: activityId(raw),
+  const decision_id = activityId(raw);
+  const summary = {
+    decision_id,
     ...field('label', localized(raw.activity_label, language, notices)),
-    document_ids: canonicalIds(raw.decided_on_a_realization_of, 'document'),
-    recording_document_ids: canonicalIds(raw.recorded_in_a_realization_of, 'document'),
-    partial_document_ids: canonicalIds(raw.decided_on_a_part_of_a_realization_of, 'document'),
-    vote_item_ids: canonicalIds(raw.inverse_consists_of, 'activity'),
+    document_ids: linkedIds(raw.decided_on_a_realization_of, 'document', decision_id, notices),
+    recording_document_ids: linkedIds(
+      raw.recorded_in_a_realization_of,
+      'document',
+      decision_id,
+      notices,
+    ),
+    partial_document_ids: linkedIds(
+      raw.decided_on_a_part_of_a_realization_of,
+      'document',
+      decision_id,
+      notices,
+    ),
+    vote_item_ids: linkedIds(raw.inverse_consists_of, 'activity', decision_id, notices),
     ...field('date', raw.activity_date),
     ...field('start_time', raw.activity_start_date),
     ...field('order', raw.activity_order),
@@ -1043,15 +1122,21 @@ export function normalizeDecisionSummary(
     ...field('favor', raw.number_of_votes_favor),
     ...field('against', raw.number_of_votes_against),
     ...field('abstention', raw.number_of_votes_abstention),
+  };
+  const votersByPosition = new Map(
+    voterPositions.map((position) => [position, decisionVoters(raw, position, notices)] as const),
+  );
+  return {
+    ...summary,
     voter_counts: voterPositions.flatMap((position) => {
-      const voters = decisionVoters(raw, position);
+      const voters = votersByPosition.get(position);
       return voters === undefined ? [] : [{ position, count: voters.length }];
     }),
     source_url: sourceUrl(raw.id),
     ...(mepId !== undefined && {
       mep_position: {
-        recorded: memberPositions(raw, mepId, false),
-        intended: memberPositions(raw, mepId, true),
+        recorded: memberPositions(votersByPosition, mepId, false),
+        intended: memberPositions(votersByPosition, mepId, true),
       },
     }),
   };
@@ -1080,9 +1165,14 @@ export function normalizeVoteItem(raw: RawVoteItem, language: string, notices: s
   return {
     vote_item_id,
     ...field('label', localized(raw.activity_label, language, notices)),
-    document_ids: canonicalIds(raw.based_on_a_realization_of, 'document'),
+    document_ids: linkedIds(raw.based_on_a_realization_of, 'document', vote_item_id, notices),
     procedure_ids: procedureIds(raw.inverse_consists_of, vote_item_id, notices),
-    recording_document_ids: canonicalIds(raw.recorded_in_a_realization_of, 'document'),
+    recording_document_ids: linkedIds(
+      raw.recorded_in_a_realization_of,
+      'document',
+      vote_item_id,
+      notices,
+    ),
     ...field(
       'decision_count',
       raw.consists_of === undefined ? undefined : references(raw.consists_of).length,
@@ -1118,7 +1208,7 @@ export function normalizeAgendaItem(
     ...field('order', raw.activity_order),
     ...field('start_time', startTime),
     procedure_ids: procedureIds(raw.inverse_was_scheduled_in, agenda_item_id, notices),
-    document_ids: canonicalIds(raw.based_on_a_realization_of, 'document'),
+    document_ids: linkedIds(raw.based_on_a_realization_of, 'document', agenda_item_id, notices),
     source_url: sourceUrl(raw.id),
   };
 }
@@ -1126,10 +1216,14 @@ export function normalizeAgendaItem(
 export function slotAgendaItems(raw: RawAgendaRecord): string[] {
   return references(raw.consists_of).map(sourceUrl);
 }
-function memberPositions(raw: RawDecision, memberId: string, intended: boolean) {
+function memberPositions(
+  votersByPosition: ReadonlyMap<VoterPosition, string[] | undefined>,
+  memberId: string,
+  intended: boolean,
+) {
   const published = recordedPositions.map((position) => ({
     position,
-    voters: decisionVoters(raw, intended ? `intended_${position}` : position),
+    voters: votersByPosition.get(intended ? `intended_${position}` : position),
   }));
   const unavailable_positions = published
     .filter(({ voters }) => voters === undefined)
@@ -1142,7 +1236,7 @@ function memberPositions(raw: RawDecision, memberId: string, intended: boolean) 
     availability:
       unavailable_positions.length === 0
         ? ('published' as const)
-        : unavailable_positions.length === 3
+        : unavailable_positions.length === recordedPositions.length
           ? ('unavailable' as const)
           : ('partial' as const),
   };

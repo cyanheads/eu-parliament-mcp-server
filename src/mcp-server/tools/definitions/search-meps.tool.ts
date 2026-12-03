@@ -50,10 +50,10 @@ export const searchMepsTool = tool('euparl_search_meps', {
         "Members seated on this YYYY-MM-DD date, not after today (UTC); exclusive with term. Country and group match as published that day. A term's first sitting day can return an incomplete roster or an upstream error; use the next day.",
       ),
       country: optionalString().describe(
-        'ISO alpha-2 code, any case. United Kingdom members are published as GB (UK accepted), on historical rosters only. See euparl_list_reference topic mep_filters.',
+        'ISO alpha-2 code or English country name, any case. UK and Great Britain map to GB, historical only. See euparl_list_reference topic mep_filters.',
       ),
       political_group: optionalString().describe(
-        'Group code, current or historical (PPE, S-D, PPE-DE, GUE-NGL…), or published label (S&D, Verts/ALE, The Left), any case; EPP, Greens/EFA and Patriots also work. euparl_list_reference topic mep_filters lists codes, labels and periods. GUE/NGL is GUE-NGL on terms 0–8 and through 2020-12-18, else THE-LEFT. Current and mandate_date rosters match the code in force that day; a term roster matches memberships not ended when the term began, not who sat in the group during the term (use mandate_date).',
+        'Current or historical group code (PPE, S-D, PPE-DE, GUE-NGL), published label (S&D, Verts/ALE, The Left), or alias (EPP, Greens, Greens/EFA, Patriots), any case. euparl_list_reference topic mep_filters lists codes, labels and periods. GUE/NGL selects GUE-NGL on terms 0–8 and dates through 2020-12-18, else THE-LEFT. Current and mandate_date match the code in force that day. Term rosters match memberships not ended at term start, including later memberships. Use mandate_date for affiliation on a day.',
       ),
       gender: optionalString().describe('Gender code FEMALE, MALE, NAP, NKN or NST, any case.'),
       ...pagingInputFields('meps'),

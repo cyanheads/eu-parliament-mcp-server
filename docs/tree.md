@@ -1,6 +1,6 @@
 # eu-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-11-13 18:29:59
+Generated on: 2026-12-03 11:36:15
 
 ```text
 eu-parliament-mcp-server/
@@ -201,6 +201,7 @@ eu-parliament-mcp-server/
 │       ├── list-procedures.tool.test.ts
 │       ├── list-questions.tool.test.ts
 │       ├── list-reference.tool.test.ts
+│       ├── malformed-references.test.ts
 │       ├── search-documents.tool.test.ts
 │       ├── search-meps.tool.test.ts
 │       └── search-speeches.tool.test.ts

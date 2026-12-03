@@ -139,32 +139,26 @@ describe('euparl_get_plenary_votes contract', () => {
     expect(named.voters).toEqual([{ mep_id: '900000001' }, { mep_id: '900000002' }]);
     expect(String(named.notice ?? '')).not.toContain(unnamedNotice);
   });
-  it('fails a decision with a malformed relation as a Parliament serialization failure naming no input', async () => {
+  it('preserves decision rows and valid documents alongside a malformed relation', async () => {
     installToolHttp(() =>
       envelopeResponse([
         decisionRecord,
-        { ...namedDecision, decided_on_a_realization_of: ['eli/dl/doc/A 10'] },
+        {
+          ...namedDecision,
+          decided_on_a_realization_of: ['eli/dl/doc/A 10', 'eli/dl/doc/A-10-2024-0001'],
+        },
       ]),
     );
-    const failure = await runToolContract(getPlenaryVotesTool, { sitting_id: '2025-01-15' });
-    const { error } = z
-      .object({
-        error: z.object({
-          code: z.number(),
-          message: z.string(),
-          data: z.record(z.string(), z.unknown()),
-        }),
-      })
-      .parse(failure.structuredContent);
-    expect(failure.isError).toBe(true);
-    expect(error.code).toBe(JsonRpcErrorCode.SerializationError);
-    expect(error.data.reason).toBeUndefined();
-    expect(error.message).toBe(
-      'Parliament returned a record with a malformed document identifier "eli/dl/doc/A 10".',
+    const result = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, { sitting_id: '2025-01-15' }),
     );
-    for (const parameter of Object.keys(getPlenaryVotesTool.input.shape))
-      expect(error.message).not.toMatch(new RegExp(`\\b${parameter}\\b`));
-    expect(contractText(failure)).toContain(error.message);
+    expect(result).toMatchObject({
+      decisions: [
+        { decision_id: decisionRecord.activity_id },
+        { decision_id: namedDecision.activity_id, document_ids: ['A-10-2024-0001'] },
+      ],
+    });
+    expect(result.notice).toContain(`"eli/dl/doc/A 10" on ${namedDecision.activity_id}`);
   });
   it.each(['900000001', 'person/900000001', 'https://data.europarl.europa.eu/person/900000001'])(
     'returns independent recorded and intended membership for %s without a roster request',
@@ -860,18 +854,37 @@ describe('euparl_get_plenary_votes contract', () => {
         'The page at offset 1000 returned no sittings. Restart at offset 0 or return to the previous page.',
     });
   });
-  it('keeps the no-sittings guidance for an empty year at offset 0', async () => {
+  it.each([
+    [2013, 'Parliament publishes sittings from 2014.'],
+    [2014, 'No sittings matched this year. Try another year.'],
+  ])('explains an empty sitting year %s at offset zero', async (year, notice) => {
     installToolHttp(() => new Response(null, { status: 204 }));
     expect(
-      expectSuccessTwin(
-        await runToolContract(getPlenaryVotesTool, { mode: 'sittings', year: 2009 }),
-      ),
+      expectSuccessTwin(await runToolContract(getPlenaryVotesTool, { mode: 'sittings', year })),
     ).toMatchObject({
       sittings: [],
       page: { offset: 0, returned: 0, has_more: false },
-      notice: 'No sittings matched this year. Try another year.',
+      notice,
     });
   });
+
+  it.each([
+    ['2013-12-31', undefined, 'Parliament publishes sittings and vote items from 2014.'],
+    ['2016-03-09', undefined, 'mode vote_items and the same sitting_id'],
+    ['2016-03-09', 'A8-0001/2016', 'mode vote_items and the same sitting_id'],
+    ['2019-01-14', undefined, 'mode sittings and year to discover available sittings'],
+  ] as const)(
+    'routes empty decisions for %s and filter %s by coverage',
+    async (sitting_id, document_id, hint) => {
+      installToolHttp(() => new Response(null, { status: 404 }));
+      const data = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, { sitting_id, document_id }),
+      );
+      expect(data.decisions).toEqual([]);
+      expect(data.notice).toContain(hint);
+      if (sitting_id < '2019-01-14') expect(data.notice).toContain('2019-01-14');
+    },
+  );
 
   it.each([
     ['decisions', 100],
@@ -1967,7 +1980,7 @@ describe('euparl_get_plenary_votes part-of and vote-item relations', () => {
     [404, { vote_item_id: 'MTG-PL-2018-12-12-VOT-ITM-000001' }],
     [204, { vote_item_id: 'MTG-PL-2018-12-12-VOT-ITM-000001', document_id: 'A-8-2018-0400' }],
   ] as const)(
-    'routes a filtered HTTP %i sitting %j to sitting discovery',
+    'routes a filtered HTTP %i sitting %j before decision coverage to the minutes',
     async (status, filters) => {
       installToolHttp(() => new Response(null, { status }));
       const data = expectSuccessTwin(
@@ -1977,7 +1990,7 @@ describe('euparl_get_plenary_votes part-of and vote-item relations', () => {
         decisions: [],
         totalCount: 0,
         notice:
-          'No decision data was published for this sitting. Call euparl_get_plenary_votes with mode sittings and year to discover available sittings.',
+          'Parliament publishes no decision records for sittings before 2019-01-14. Call euparl_get_plenary_votes with mode vote_items and the same sitting_id. Open its recording_document_ids with euparl_search_documents mode get for the minutes.',
       });
     },
   );

@@ -37,6 +37,124 @@ const speech = {
 };
 
 describe('euparl_search_speeches contract', () => {
+  it.each([{ text: 'Klima' }, { title: 'Klima' }, {}])(
+    'keeps original and requested text languages independent for search %j',
+    async (keywords) => {
+      const fetcher = installToolHttp(() =>
+        Response.json({
+          meta: { total: 1 },
+          data: [
+            {
+              ...speech,
+              recorded_in_a_realization_of: {
+                id: 'eli/dl/doc/SUBDIVISION-1',
+                originalLanguage: ['http://publications.europa.eu/resource/authority/language/DEU'],
+                'api:xmlFragment': {
+                  fr: '<oralStatements><speech><from xml:lang="fr">Présidente</from><blockContainer><p>Climat</p></blockContainer></speech></oralStatements>',
+                },
+              },
+            },
+          ],
+        }),
+      );
+      const result = await runToolContract(searchSpeechesTool, {
+        ...keywords,
+        original_language: 'DE',
+        language: 'fr',
+        include_text: true,
+        limit: 3,
+      });
+      expect(expectSuccessTwin(result)).toMatchObject({
+        items: [
+          {
+            original_languages: ['de'],
+            language_tags: ['fr'],
+            text: { language: 'fr', value: 'Climat' },
+          },
+        ],
+        appliedFilters: { original_language: 'de', language: 'fr', include_text: true },
+        page: { returned: 1, has_more: false },
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      const query = Object.fromEntries(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams);
+      expect(query).toMatchObject({
+        ...keywords,
+        'original-language': 'de',
+        'search-language': 'fr',
+        'include-output': 'xml_fragment',
+        language: 'fr',
+        limit: Object.keys(keywords).length === 0 ? '100' : '3',
+      });
+    },
+  );
+
+  it('keeps a valid original-language filter on an empty search', async () => {
+    const fetcher = installToolHttp(() => new Response(null, { status: 204 }));
+    expect(
+      expectSuccessTwin(await runToolContract(searchSpeechesTool, { original_language: 'fr' })),
+    ).toMatchObject({
+      items: [],
+      appliedFilters: { original_language: 'fr' },
+      page: { returned: 0, has_more: false },
+    });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('original-language')).toBe(
+      'fr',
+    );
+  });
+
+  it.each(['DEU', 'mul', 'xx'])(
+    'rejects the invalid original-language code %s before HTTP',
+    async (original_language) => {
+      const fetcher = installToolHttp(() => envelopeResponse([]));
+      const result = await runToolContract(searchSpeechesTool, { original_language });
+      expectErrorTwin(
+        result,
+        'invalid_filter',
+        'Call euparl_list_reference with topic identifiers for every accepted code, then retry original_language with one of them.',
+        JsonRpcErrorCode.ValidationError,
+      );
+      expect(contractText(result)).toContain(`original_language filter "${original_language}"`);
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects original_language on speech get before HTTP', async () => {
+    const fetcher = installToolHttp(() => envelopeResponse([]));
+    const result = await runToolContract(searchSpeechesTool, {
+      mode: 'get',
+      speech_id: 'SPEECH-1',
+      original_language: 'de',
+    });
+    expectErrorTwin(
+      result,
+      'invalid_mode_fields',
+      'Remove original_language, or select a mode that accepts original_language.',
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('returns both error surfaces when a later speech page is empty inside the capped total', async () => {
+    const fetcher = installToolHttp((url) =>
+      url.searchParams.get('offset') === '100'
+        ? Response.json({
+            data: Array.from({ length: 100 }, (_, i) => ({ id: `eli/dl/event/S-${i + 100}` })),
+            meta: { total: 10000 },
+          })
+        : new Response(null, { status: 204 }),
+    );
+    const result = await runToolContract(searchSpeechesTool, { term: 9, offset: 150, limit: 100 });
+    expectErrorTwin(
+      result,
+      'upstream_paging_stalled',
+      'Retry the same euparl tool call later; do not treat an incomplete lookup as a complete result.',
+      JsonRpcErrorCode.ServiceUnavailable,
+    );
+    expect(
+      fetcher.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('offset')),
+    ).toEqual(['100', '200']);
+  });
+
   it.each([8, 11])('rejects unsupported speech term %i at the schema boundary', async (term) => {
     const fetcher = installToolHttp(() => envelopeResponse([]));
     const result = await runToolContract<Parameters<typeof runToolContract>[0]>(
@@ -198,7 +316,7 @@ describe('euparl_search_speeches contract', () => {
     expectErrorTwin(
       result,
       'invalid_filter',
-      'Narrow text, title, person_id, activity_type or sitting dates. Restart paging at offset 0 after narrowing.',
+      'Narrow text, title, person_id, original_language, activity_type or sitting dates. Restart paging at offset 0 after narrowing.',
     );
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
@@ -523,7 +641,7 @@ describe('euparl_search_speeches contract', () => {
     expectErrorTwin(
       await runToolContract(searchSpeechesTool, input),
       'invalid_arguments',
-      'Unknown key snapshot. This tool accepts: mode, speech_id, term, text, title, person_id, activity_type, sitting_date, sitting_date_end, include_text, offset, limit, language.',
+      'Unknown key snapshot. This tool accepts: mode, speech_id, term, text, title, person_id, original_language, activity_type, sitting_date, sitting_date_end, include_text, offset, limit, language.',
     );
     expect(fetcher).not.toHaveBeenCalled();
   });

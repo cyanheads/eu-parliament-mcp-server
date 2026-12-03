@@ -205,6 +205,40 @@ export const procedureSchema = z.object({
   had_participation: participationsSchema,
   created_a_realization_of: referencesSchema,
 });
+/** Detail retains the agenda relation for the selected section to interpret. */
+export const procedureDetailSchema = procedureSchema.extend({
+  was_scheduled_in: z.unknown().optional(),
+});
+const procedureAgendaRecordSchema = z
+  .object({
+    id: z.string(),
+    activity_id: z.string().optional(),
+    ...activityDateFields,
+    had_activity_type: z.string().optional(),
+    occured_at_stage: z.string().optional(),
+    notation_agendaPoint: z.string().optional(),
+    documented_by_a_realization_of: referencesSchema,
+  })
+  .transform(foldActivityDate);
+const procedureAgendaEntrySchema = z
+  .union([z.string(), procedureAgendaRecordSchema])
+  .transform(
+    (row): z.infer<typeof procedureAgendaRecordSchema> =>
+      typeof row === 'string' ? { id: row } : row,
+  );
+/** Accepts a bare reference, an embedded row, or a list of either. */
+export const procedureAgendaSchema = z
+  .union([
+    z.array(procedureAgendaEntrySchema),
+    procedureAgendaEntrySchema.transform((row) => [row]),
+  ])
+  .optional();
+/** The overview counts raw entries without interpreting any embedded metadata. */
+export function procedureAgendaCount(relation: unknown): number {
+  if (Array.isArray(relation)) return relation.length;
+  return referenceSchema.safeParse(relation).success ? 1 : 0;
+}
+export type RawProcedureAgenda = NonNullable<z.infer<typeof procedureAgendaSchema>>;
 /** Memberships deliberately omit contact details. */
 const membershipSchema = z.object({
   id: z.string(),

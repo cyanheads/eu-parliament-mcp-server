@@ -1155,7 +1155,7 @@ describe('euparl_search_documents contract', () => {
       'superseded_by_ids',
     ];
     const overHundred =
-      'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict or work_type to 100 or fewer, which arrive whole in one request.';
+      'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role to 100 or fewer, which arrive whole in one request.';
     /** A `/meps-declarations` list response carrying Parliament's `meta.total`. */
     const declarationList = (data: unknown[], total: number) =>
       new Response(JSON.stringify({ data, meta: { total } }));
@@ -1188,6 +1188,142 @@ describe('euparl_search_documents contract', () => {
     /** One upstream path per call, in call order. */
     const paths = (fetcher: ReturnType<typeof installToolHttp>) =>
       fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname);
+
+    it.each([
+      ['imco', 'RAPPORTEUR_SHADOW_REPORT'],
+      ['org/IMCO', 'def/ep-roles/RAPPORTEUR_SHADOW_REPORT'],
+    ])(
+      'uses the declaration committee and role filters %s and %s in one request',
+      async (committee, capacity_role) => {
+        const fetcher = installToolHttp(() => declarationList([declarationRow], 1));
+        const result = await runToolContract(searchDocumentsTool, {
+          source: 'mep_declarations',
+          related_process_id: '2021/0106(COD)',
+          awareness_of_conflict: false,
+          committee,
+          capacity_role,
+        });
+        expect(expectSuccessTwin(result)).toMatchObject({
+          items: [
+            {
+              document_id: 'DCI-124884-2023-11-17-324583',
+              capacities: [
+                {
+                  role: 'def/ep-roles/RAPPORTEUR_SHADOW_REPORT',
+                  organization_id: 'org/IMCO',
+                },
+              ],
+            },
+          ],
+          appliedFilters: {
+            committee: 'IMCO',
+            capacity_role: 'RAPPORTEUR_SHADOW_REPORT',
+            awareness_of_conflict: false,
+          },
+          page: { returned: 1, has_more: false },
+          totalCount: 1,
+        });
+        expect(paths(fetcher)).toEqual(['/api/v2/meps-declarations']);
+        const query = new URL(String(fetcher.mock.calls[0]?.[0])).searchParams;
+        expect(Object.fromEntries(query)).toMatchObject({
+          'body-id': 'IMCO',
+          'capacity-role': 'RAPPORTEUR_SHADOW_REPORT',
+          'related-process-id': '2021-0106',
+          'filter-output': 'no-awareness-of-conflict',
+        });
+      },
+    );
+
+    it('returns an empty success for a valid nonmatching declaration role', async () => {
+      const fetcher = installToolHttp(() => new Response(null, { status: 204 }));
+      const result = await runToolContract(searchDocumentsTool, {
+        source: 'mep_declarations',
+        related_process_id: '2021/0106(COD)',
+        capacity_role: 'RAPPORTEUR',
+      });
+      expect(expectSuccessTwin(result)).toMatchObject({
+        items: [],
+        appliedFilters: { related_process_id: '2021-0106', capacity_role: 'RAPPORTEUR' },
+        page: { returned: 0, has_more: false },
+      });
+      expect(paths(fetcher)).toEqual(['/api/v2/meps-declarations']);
+    });
+
+    it.each(['AUTHOR', 'NOT_A_ROLE'])(
+      'rejects unsupported declaration capacity role %s before HTTP',
+      async (capacity_role) => {
+        const fetcher = installToolHttp(() => declarationList([], 0));
+        const result = await runToolContract(searchDocumentsTool, {
+          source: 'mep_declarations',
+          capacity_role,
+        });
+        expectErrorTwin(
+          result,
+          'invalid_filter',
+          'Pass one of the listed declaration capacity roles, bare or with the def/ep-roles/ prefix.',
+          JsonRpcErrorCode.ValidationError,
+        );
+        expect(contractText(result)).toContain(`capacity_role filter "${capacity_role}"`);
+        expect(fetcher).not.toHaveBeenCalled();
+      },
+    );
+
+    it('rejects a malformed declaration committee filter before HTTP', async () => {
+      const fetcher = installToolHttp(() => declarationList([], 0));
+      const result = await runToolContract(searchDocumentsTool, {
+        source: 'mep_declarations',
+        committee: 'org/',
+      });
+      expectErrorTwin(
+        result,
+        'invalid_filter',
+        'Pass a committee code, bare or with the org/ prefix.',
+        JsonRpcErrorCode.ValidationError,
+      );
+      expect(contractText(result)).toContain('committee filter "org/"');
+      expect(fetcher).not.toHaveBeenCalled();
+    });
+
+    it.each([{ committee: 'IMCO' }, { capacity_role: 'RAPPORTEUR' }])(
+      'rejects declaration filter %j on other search sources and get mode before HTTP',
+      async (filter) => {
+        const [field] = Object.keys(filter);
+        const fetcher = installToolHttp(() => declarationList([], 0));
+        const search = await runToolContract(searchDocumentsTool, {
+          source: 'committee',
+          ...filter,
+        });
+        expectErrorTwin(
+          search,
+          'invalid_filter',
+          'Use source mep_declarations for person_id, awareness_of_conflict, committee or capacity_role, or remove those filters.',
+          JsonRpcErrorCode.ValidationError,
+        );
+        const get = await runToolContract(searchDocumentsTool, {
+          mode: 'get',
+          document_id: awareId,
+          ...filter,
+        });
+        expectErrorTwin(
+          get,
+          'invalid_mode_fields',
+          `Remove ${field}, or select a mode that accepts ${field}.`,
+        );
+        expect(fetcher).not.toHaveBeenCalled();
+      },
+    );
+
+    it('renders a declared error when Parliament truncates the raw declaration page before its total', async () => {
+      const fetcher = installToolHttp(() => declarationList([declarationRow], 2));
+      const result = await runToolContract(searchDocumentsTool, { source: 'mep_declarations' });
+      expectErrorTwin(
+        result,
+        'upstream_paging_stalled',
+        'Retry the same euparl tool call later; do not treat an incomplete lookup as a complete result.',
+        JsonRpcErrorCode.ServiceUnavailable,
+      );
+      expect(paths(fetcher)).toEqual(['/api/v2/meps-declarations']);
+    });
 
     it('returns the 2021/0106(COD) declaration with its capacity on both surfaces in one request', async () => {
       const fetcher = installToolHttp(() => declarationList([declarationRow], 1));
@@ -1360,7 +1496,7 @@ describe('euparl_search_documents contract', () => {
       expectErrorTwin(
         window,
         'invalid_filter',
-        'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict or work_type. Restart paging at offset 0 after narrowing.',
+        'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role. Restart paging at offset 0 after narrowing.',
         JsonRpcErrorCode.ValidationError,
       );
       expect(contractText(window)).toContain(
@@ -1379,7 +1515,7 @@ describe('euparl_search_documents contract', () => {
       );
       expect(empty).toMatchObject({ items: [], page: { returned: 0, has_more: false } });
       expect(empty.notice).toBe(
-        'No MEP declarations matched. Remove a named filter, or select by person_id or related_process_id; title matches the member name, capacity, committee and procedure a declaration title carries.',
+        'No MEP declarations matched. Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.',
       );
     });
 
@@ -1454,7 +1590,7 @@ describe('euparl_search_documents contract', () => {
     });
 
     const misplaced =
-      'Use source mep_declarations for person_id or awareness_of_conflict, or remove those filters.';
+      'Use source mep_declarations for person_id, awareness_of_conflict, committee or capacity_role, or remove those filters.';
     const adoptedOnly = (key: string) =>
       `Remove ${key} for source mep_declarations and narrow by year, or by title, which matches the member, capacity, committee and procedure a declaration title names; text and sitting dates search source adopted_texts.`;
     it.each([
@@ -1818,7 +1954,7 @@ describe('euparl_search_documents contract', () => {
     expectErrorTwin(
       await runToolContract(searchDocumentsTool, input),
       'invalid_arguments',
-      'Unknown key snapshot. This tool accepts: mode, source, document_id, text, title, year, term, work_type, sitting_date, sitting_date_end, related_process_id, person_id, awareness_of_conflict, offset, limit, language.',
+      'Unknown key snapshot. This tool accepts: mode, source, document_id, text, title, year, term, work_type, sitting_date, sitting_date_end, related_process_id, person_id, committee, capacity_role, awareness_of_conflict, offset, limit, language.',
     );
     expect(fetcher).not.toHaveBeenCalled();
   });

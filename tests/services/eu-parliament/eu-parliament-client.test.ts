@@ -147,6 +147,8 @@ describe('EuParliamentClient', () => {
           limit: 100,
           'person-id': '124867',
           'related-process-id': '2021-0106',
+          'body-id': 'IMCO',
+          'capacity-role': 'RAPPORTEUR',
           year: 2026,
           'parliamentary-term': 10,
           'filter-output': 'no-awareness-of-conflict',
@@ -159,13 +161,16 @@ describe('EuParliamentClient', () => {
         client.operation(signal()),
       );
       expect(String(fetcher.mock.calls[0]?.[0])).toBe(
-        'https://data.europarl.europa.eu/api/v2/meps-declarations?offset=100&limit=100&person-id=124867&related-process-id=2021-0106&year=2026&parliamentary-term=10&filter-output=no-awareness-of-conflict&title=BENIFEI&search-language=en&language=en&work-type=MEMBER_DECLARATION_INTEREST_CONFLICT&format=application%2Fld%2Bjson',
+        'https://data.europarl.europa.eu/api/v2/meps-declarations?offset=100&limit=100&person-id=124867&related-process-id=2021-0106&body-id=IMCO&capacity-role=RAPPORTEUR&year=2026&parliamentary-term=10&filter-output=no-awareness-of-conflict&title=BENIFEI&search-language=en&language=en&work-type=MEMBER_DECLARATION_INTEREST_CONFLICT&format=application%2Fld%2Bjson',
       );
     });
     it.each([
       ['meps-declarations', { text: 'BENIFEI' }],
       ['meps-declarations', { 'sort-by': 'doc-id:asc' }],
-      ['meps-declarations', { 'capacity-role': 'RAPPORTEUR' }],
+      ['adopted-texts', { 'capacity-role': 'RAPPORTEUR' }],
+      ['committee-documents', { 'body-id': 'IMCO' }],
+      ['meps-declarations/DCI-124760-2024-12-17-425114', { 'body-id': 'IMCO' }],
+      ['meps-declarations/DCI-124760-2024-12-17-425114', { 'capacity-role': 'RAPPORTEUR' }],
       ['meps-declarations/DCI-124760-2024-12-17-425114', { language: 'en' }],
       ['meps-declarations/DCI-124760-2024-12-17-425114', { limit: 1 }],
       ['meps-declarations/DCI-1/x', {}],
@@ -195,8 +200,14 @@ describe('EuParliamentClient', () => {
   it.each([
     [
       'speeches',
-      { offset: 0, limit: 100, 'include-output': 'xml_fragment', language: 'en' },
-      'speeches?offset=0&limit=100&include-output=xml_fragment&language=en',
+      {
+        offset: 0,
+        limit: 100,
+        'original-language': 'de',
+        'include-output': 'xml_fragment',
+        language: 'en',
+      },
+      'speeches?offset=0&limit=100&original-language=de&include-output=xml_fragment&language=en',
     ],
     [
       'speeches/MTG-PL-2024-03-12-OTH-22050000',
@@ -215,6 +226,7 @@ describe('EuParliamentClient', () => {
   it.each([
     ['speeches/S-1', { limit: 1 }],
     ['speeches/S-1', { 'search-language': 'en' }],
+    ['speeches/S-1', { 'original-language': 'de' }],
     ['speeches/S-1/x', { language: 'en' }],
     ['documents/ABC', { 'include-output': 'xml_fragment' }],
     ['parliamentary-questions/E-10-2025-000001', { language: 'en' }],

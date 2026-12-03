@@ -142,35 +142,48 @@ describe('euparl_search_meps contract', () => {
     expect(url.searchParams.get('gender')).toBe('FEMALE');
   });
 
-  it('continues complete local pages and handles past-end offsets', async () => {
-    installToolHttp(() => envelopeResponse(rosterRecords));
-    const first = expectSuccessTwin(await runToolContract(searchMepsTool, { term: 9, limit: 1 }));
+  it('continues local pages with country and group aliases and handles past-end offsets', async () => {
+    const germanGreens = rosterRecords.map((record) => ({
+      ...record,
+      'api:country-of-representation': 'DE',
+      'api:political-group': 'VERTS-ALE',
+    }));
+    const fetcher = installToolHttp(() => envelopeResponse(germanGreens));
+    const filters = { country: 'Germany', political_group: 'Greens', term: 9, limit: 1 };
+    const first = expectSuccessTwin(await runToolContract(searchMepsTool, filters));
     expect(first).toMatchObject({
       items: [{ mep_id: '900000001' }],
       totalCount: 2,
       page: { limit: 1, returned: 1, next_offset: 1 },
       truncated: true,
       cap: 1,
+      appliedFilters: { country: 'DE', political_group: 'VERTS-ALE' },
     });
     const snapshot = snapshotOf(first);
     const second = expectSuccessTwin(
-      await runToolContract(searchMepsTool, { term: 9, limit: 1, offset: 1, snapshot }),
+      await runToolContract(searchMepsTool, { ...filters, offset: 1, snapshot }),
     );
     expect(second).toMatchObject({
       items: [{ mep_id: '900000002' }],
       page: { returned: 1, has_more: false, snapshot },
     });
     const past = expectSuccessTwin(
-      await runToolContract(searchMepsTool, { term: 9, offset: 1000, snapshot }),
+      await runToolContract(searchMepsTool, { ...filters, offset: 1000, snapshot }),
     );
     expect(past).toMatchObject({
       items: [],
       totalCount: 2,
       page: { offset: 1000, returned: 0, has_more: false },
     });
+    expect(fetcher).toHaveBeenCalledTimes(3);
+    for (const [url] of fetcher.mock.calls) {
+      const params = new URL(String(url)).searchParams;
+      expect(params.get('country-of-representation')).toBe('DE');
+      expect(params.get('political-group')).toBe('VERTS-ALE');
+    }
   });
 
-  it.each([' gb ', 'UK'])(
+  it.each([' gb ', 'UK', 'United Kingdom', 'Great Britain'])(
     'routes United Kingdom input %j as GB while preserving historical published group identities',
     async (country) => {
       const fetcher = installToolHttp(() =>
@@ -380,14 +393,19 @@ describe('euparl_search_meps contract', () => {
 
   it('rejects an unknown group on both surfaces with the value, every code and the listing call before HTTP', async () => {
     const fetcher = installToolHttp(() => envelopeResponse([]));
-    const result = await runToolContract(searchMepsTool, { political_group: 'bogus' });
+    const result = await runToolContract(searchMepsTool, { political_group: 'Gree' });
     expectErrorTwin(
       result,
       'invalid_filter',
       'Call euparl_list_reference with topic mep_filters for each group code with its label and periods, then retry with one of them.',
       JsonRpcErrorCode.ValidationError,
     );
-    for (const text of ['political_group filter "bogus"', 'Accepted codes: ALDE,', 'VERTS-ALE.'])
+    for (const text of [
+      'political_group filter "Gree"',
+      'Accepted codes: ALDE,',
+      'VERTS-ALE.',
+      'Greens',
+    ])
       expect(contractText(result)).toContain(text);
     expect(contractText(result)).not.toContain('PATRIOTS');
     expect(fetcher).not.toHaveBeenCalled();
@@ -457,7 +475,6 @@ describe('euparl_search_meps contract', () => {
   });
 
   it.each([
-    [{ country: 'ZZ' }, mepFiltersHint('country')],
     [{ gender: 'bogus' }, mepFiltersHint('gender')],
     [
       { language: 'xx' },
@@ -471,6 +488,20 @@ describe('euparl_search_meps contract', () => {
       hint,
       JsonRpcErrorCode.ValidationError,
     );
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('rejects an unknown country on both surfaces and points to accepted names and codes', async () => {
+    const fetcher = installToolHttp(() => envelopeResponse([]));
+    const result = await runToolContract(searchMepsTool, { country: 'XX' });
+    expectErrorTwin(
+      result,
+      'invalid_filter',
+      mepFiltersHint('country'),
+      JsonRpcErrorCode.ValidationError,
+    );
+    expect(contractText(result)).toContain('Unsupported country filter "XX". Accepted codes: BE,');
+    expect(contractText(result)).toContain('English country names are accepted too');
     expect(fetcher).not.toHaveBeenCalled();
   });
 

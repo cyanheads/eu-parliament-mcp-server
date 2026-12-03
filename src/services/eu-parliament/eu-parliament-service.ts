@@ -52,6 +52,7 @@ import {
   type Paging,
   pageCaps,
   pageWindow,
+  procedureAgendaItems,
   procedureIds,
   type RecordedVoters,
   recordedVoters,
@@ -66,9 +67,11 @@ import {
 import {
   documentFamily,
   firstDecisionSitting,
+  firstSittingYear,
   labelCitation,
   listed,
   normalizeCode,
+  normalizeDeclarationCapacityRole,
   politicalGroupNotice,
   type ReferenceEntry,
   type ReferenceTopic,
@@ -84,6 +87,9 @@ import {
   documentFamilySchema,
   documentSchema,
   mepSchema,
+  procedureAgendaCount,
+  procedureAgendaSchema,
+  procedureDetailSchema,
   procedureSchema,
   questionSchema,
   type RawAgendaRecord,
@@ -124,12 +130,14 @@ export interface ProceduresInput extends Paging {
 /** Procedure detail input. */
 export interface ProcedureInput extends Paging {
   procedure_id: string;
-  section?: 'overview' | 'events' | 'participants' | 'documents';
+  section?: 'overview' | 'events' | 'participants' | 'documents' | 'agenda_items';
 }
 /** Document family search or canonical detail. */
 export interface DocumentsInput extends Paging {
   /** A declared awareness of a conflict of interest; `false` selects declarations of none. */
   awareness_of_conflict?: boolean;
+  capacity_role?: string;
+  committee?: string;
   document_id?: string;
   mode?: 'search' | 'get';
   person_id?: string;
@@ -148,6 +156,7 @@ export interface SpeechesInput extends Paging {
   activity_type?: string;
   include_text?: boolean;
   mode?: 'search' | 'get';
+  original_language?: string;
   person_id?: string;
   sitting_date?: string;
   sitting_date_end?: string;
@@ -435,6 +444,8 @@ const sourceFilters = {
   related_process_id: adoptedTextsAndDeclarations,
   person_id: declarationsOnly,
   awareness_of_conflict: declarationsOnly,
+  committee: declarationsOnly,
+  capacity_role: declarationsOnly,
 } as const satisfies Partial<Record<keyof DocumentsInput, readonly DocumentSource[]>>;
 /**
  * Rejects the filters `source` does not accept, naming each with the sources that take it, grouped
@@ -464,7 +475,7 @@ function rejectMisplacedFilters(input: DocumentsInput, source: DocumentSource): 
       : []),
     ...(misplaced.some((key) => sourceFilters[key] === declarationsOnly)
       ? [
-          'Use source mep_declarations for person_id or awareness_of_conflict, or remove those filters.',
+          'Use source mep_declarations for person_id, awareness_of_conflict, committee or capacity_role, or remove those filters.',
         ]
       : []),
   ];
@@ -548,11 +559,20 @@ function voteItemSteering(
  */
 function decisionsUnmatched(
   decisions: DecisionSummary[],
+  sittingDate: string,
   document_id: string | undefined,
   vote_item_id: string | undefined,
 ): string {
-  if (!decisions.length)
+  if (!decisions.length) {
+    if (sittingDate < firstDecisionSitting) {
+      const route =
+        Number(sittingDate.slice(0, 4)) < firstSittingYear
+          ? `Parliament publishes sittings and vote items from ${firstSittingYear}.`
+          : 'Call euparl_get_plenary_votes with mode vote_items and the same sitting_id. Open its recording_document_ids with euparl_search_documents mode get for the minutes.';
+      return `Parliament publishes no decision records for sittings before ${firstDecisionSitting}. ${route}`;
+    }
     return 'No decision data was published for this sitting. Call euparl_get_plenary_votes with mode sittings and year to discover available sittings.';
+  }
   const related = (decision: DecisionSummary) =>
     decision.document_ids.length > 0 ||
     decision.partial_document_ids.length > 0 ||
@@ -679,6 +699,9 @@ export class EuParliamentService {
         operation,
       );
       total = response.total ?? total;
+      // Validate acquisition before slicing so the same aligned page is trustworthy at every limit.
+      if (total !== undefined && offset + response.data.length < Math.min(offset + size, total))
+        stalled();
       const start = Math.max(0, paging.offset - offset);
       const rows = compare ? response.data.toSorted(compare) : response.data;
       data.push(...rows.slice(start, Math.min(size, paging.offset + paging.limit - offset)));
@@ -889,13 +912,13 @@ export class EuParliamentService {
     if (section === 'overview' && paging.offset !== 0)
       invalidMode(
         'Procedure overview rejects nonzero offset.',
-        'Use offset 0 for overview, or select events, participants or documents for continuation.',
+        'Use offset 0 for overview, or select events, participants, documents or agenda_items for continuation.',
       );
     if (section !== 'overview') localPaging(input);
     const response = await this.client.get(
       `procedures/${procedure_id}`,
       {},
-      procedureSchema,
+      procedureDetailSchema,
       operation,
     );
     const raw = response.data[0];
@@ -937,6 +960,7 @@ export class EuParliamentService {
             { name: 'events', count: events.length },
             { name: 'participants', count: participants.length },
             { name: 'documents', count: documents.length },
+            { name: 'agenda_items', count: procedureAgendaCount(raw.was_scheduled_in) },
           ],
         },
         filters,
@@ -955,6 +979,22 @@ export class EuParliamentService {
       const page = localPage(participants, paging, filters);
       return result(
         { found: true, ...overview, section, participants: page.items, page: page.page },
+        filters,
+        notices,
+        page.total,
+      );
+    }
+    if (section === 'agenda_items') {
+      const parsed = procedureAgendaSchema.safeParse(raw.was_scheduled_in);
+      if (!parsed.success)
+        throw serializationError(
+          'Parliament returned an unexpected JSON-LD record shape.',
+          { retryable: false },
+          { cause: parsed.error },
+        );
+      const page = localPage(procedureAgendaItems(parsed.data ?? [], notices), paging, filters);
+      return result(
+        { found: true, ...overview, section, agenda_items: page.items, page: page.page },
         filters,
         notices,
         page.total,
@@ -1003,6 +1043,8 @@ export class EuParliamentService {
           'related_process_id',
           'person_id',
           'awareness_of_conflict',
+          'committee',
+          'capacity_role',
         ],
       );
       detailPaging(input);
@@ -1047,7 +1089,7 @@ export class EuParliamentService {
     forbid(input, ['document_id', 'snapshot']);
     const narrowing =
       source === 'mep_declarations'
-        ? 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict or work_type.'
+        ? 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role.'
         : 'Narrow text, title, year, term, work_type, sitting dates or related_process_id.';
     if (windowed) searchWindow(paging, `${narrowing} ${restartAfterNarrowing}`);
     dates(input);
@@ -1074,6 +1116,16 @@ export class EuParliamentService {
     const person_id = input.person_id
       ? canonicalId(input.person_id, 'person', personInput('person_id'))
       : undefined;
+    const committeeInput = input.committee?.trim();
+    const committee = committeeInput
+      ? committeeInput.replace(/^org\//i, '').toUpperCase()
+      : undefined;
+    if (committee !== undefined && !/^[A-Z0-9_-]+$/.test(committee))
+      invalidFilter(
+        `Unsupported committee filter ${JSON.stringify(input.committee)}. Expected a committee code, such as IMCO or org/IMCO.`,
+        'Pass a committee code, bare or with the org/ prefix.',
+      );
+    const capacity_role = normalizeDeclarationCapacityRole(input.capacity_role);
     const filters = {
       source,
       language: paging.language,
@@ -1087,6 +1139,8 @@ export class EuParliamentService {
       ...field('related_process_id', related_process_id),
       ...field('person_id', person_id),
       ...field('awareness_of_conflict', input.awareness_of_conflict),
+      ...field('committee', committee),
+      ...field('capacity_role', capacity_role),
     };
     const query = {
       offset: paging.offset,
@@ -1108,6 +1162,8 @@ export class EuParliamentService {
         'search-language': meaningful(input.title) ? paging.language : undefined,
         'related-process-id': related_process_id,
         'person-id': person_id,
+        'body-id': committee,
+        'capacity-role': capacity_role,
         'filter-output':
           input.awareness_of_conflict === undefined
             ? undefined
@@ -1138,7 +1194,7 @@ export class EuParliamentService {
           ? emptyNotice(
               paging.offset,
               'declarations',
-              'No MEP declarations matched. Remove a named filter, or select by person_id or related_process_id; title matches the member name, capacity, committee and procedure a declaration title carries.',
+              'No MEP declarations matched. Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.',
             )
           : emptyNotice(
               paging.offset,
@@ -1216,7 +1272,7 @@ export class EuParliamentService {
     // An unknown total counts only behind a full aligned page: a 204 past the end carries none.
     if (response.total === undefined ? items.length > 0 : response.total > alignedPageSize)
       notices.push(
-        'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict or work_type to 100 or fewer, which arrive whole in one request.',
+        'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role to 100 or fewer, which arrive whole in one request.',
       );
     return { items, total: response.total };
   }
@@ -1269,7 +1325,7 @@ export class EuParliamentService {
 
   /**
    * One attempt at the family record of `raw` inside the get's deadline, mapped by `read` inside
-   * the attempt so a malformed relation degrades like any other classified failure. 204/404 gives
+   * the attempt so a malformed record degrades like any other classified failure. 204/404 gives
    * null: the family publishes no record. Any other classified failure, or a record of another
    * identity, gives undefined. Caller cancellation and unclassified throws propagate.
    */
@@ -1330,6 +1386,7 @@ export class EuParliamentService {
         'text',
         'title',
         'person_id',
+        'original_language',
         'activity_type',
         'term',
         'sitting_date',
@@ -1359,10 +1416,12 @@ export class EuParliamentService {
     }
     forbid(input, ['speech_id', 'snapshot']);
     const term = input.term ?? 10;
-    const narrowing = 'Narrow text, title, person_id, activity_type or sitting dates.';
+    const narrowing =
+      'Narrow text, title, person_id, original_language, activity_type or sitting dates.';
     searchWindow(paging, `${narrowing} ${restartAfterNarrowing}`);
     dates(input);
     const activity_type = normalizeCode(input.activity_type, 'activity_type');
+    const original_language = normalizeCode(input.original_language, 'original_language');
     const person_id = input.person_id
       ? canonicalId(input.person_id, 'person', personInput('person_id'))
       : undefined;
@@ -1372,6 +1431,7 @@ export class EuParliamentService {
       text: input.text,
       title: input.title,
       'person-id': person_id,
+      'original-language': original_language,
       'activity-type': activity_type,
       'search-language': paging.language,
       'parliamentary-term': term,
@@ -1414,6 +1474,7 @@ export class EuParliamentService {
         ...field('text', input.text),
         ...field('title', input.title),
         ...field('person_id', person_id),
+        ...field('original_language', original_language),
         ...field('activity_type', activity_type),
         ...field('sitting_date', input.sitting_date),
         ...field('sitting_date_end', input.sitting_date_end),
@@ -1864,11 +1925,13 @@ export class EuParliamentService {
       }));
       if (!sittings.length)
         notices.push(
-          emptyNotice(
-            paging.offset,
-            'sittings',
-            'No sittings matched this year. Try another year.',
-          ),
+          input.year < firstSittingYear
+            ? `Parliament publishes sittings from ${firstSittingYear}.`
+            : emptyNotice(
+                paging.offset,
+                'sittings',
+                'No sittings matched this year. Try another year.',
+              ),
         );
       return result(
         { mode, sittings, page: upstreamPage(sittings.length, paging, response.total) },
@@ -2043,7 +2106,7 @@ export class EuParliamentService {
           notices.push(
             `No published decision label matched label_contains within the selected document and vote-item filters. Remove or change label_contains (in decision labels ${labelCitation}; a label without the report citation can carry words of the vote item's title from mode vote_items instead, matched with language set to the title's language); matching text does not establish a final vote.`,
           );
-        else notices.push(decisionsUnmatched(decisions, document_id, vote_item_id));
+        else notices.push(decisionsUnmatched(decisions, sittingDate, document_id, vote_item_id));
       } else if (document_id !== undefined && vote_item_id === undefined) {
         const steering = voteItemSteering(decisions, selected);
         if (steering) notices.push(steering);
@@ -2065,7 +2128,12 @@ export class EuParliamentService {
     if (mode === 'decision') {
       const decision = normalizeDecision(raw, paging.language, notices, mep_id);
       const breakdown = input.breakdown
-        ? await this.decisionBreakdown(recordedVoters(raw), sittingDate, operation, notices)
+        ? await this.decisionBreakdown(
+            recordedVoters(raw, notices),
+            sittingDate,
+            operation,
+            notices,
+          )
         : undefined;
       return result(
         { mode, sitting_id, decision_id, decision, ...field('breakdown', breakdown) },
@@ -2075,7 +2143,7 @@ export class EuParliamentService {
     }
     const position = input.position;
     if (position === undefined) invalidMode('position is required for voters mode.');
-    const ids = decisionVoters(raw, position);
+    const ids = decisionVoters(raw, position, notices);
     let voters: { mep_id: string; name?: string }[] = (ids ?? []).map((mep_id) => ({ mep_id }));
     let resolution:
       | { scope: string; term: number; sitting_date?: string; resolved: number; unresolved: number }

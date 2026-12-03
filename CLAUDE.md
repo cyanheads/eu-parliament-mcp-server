@@ -2,7 +2,7 @@
 
 **Server:** eu-parliament-mcp-server
 **Version:** 0.2.4
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -58,6 +58,10 @@ Every upstream headers/body read shares the remaining 40-second operation deadli
 
 The upstream API is keyless, with no base-URL override. `src/config/server-config.ts` parses the one server variable, `EUPARL_CLAMP_LIMITS`, in `setup()`; the `limit` schema reads it per call and per `tools/list` emission, never at import, because `.env` loads inside `createApp()`. Otherwise use the framework settings in `.env.example`. The app declares `sessionMode: 'stateless'`; an explicit `MCP_SESSION_MODE` overrides it.
 
+`setup()` keeps configuration errors in the framework's startup banner. For environment booleans, `z.stringbool()` accepts `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` in any case.
+
+Usage reports require `MCP_USAGE_REPORTING=true` and respect `DO_NOT_TRACK`. The receiver is set in `src/index.ts` and documented in the README.
+
 ### Domain invariants
 
 - Only adopted texts and speeches accept keyword search, and MEP declarations a title search. Speech search accepts terms 9 and 10, defaulting to 10; document and question detail returns metadata and file references, not extracted bodies. Speech text comes only from `include_text`, in the requested language with no fallback.
@@ -65,7 +69,7 @@ The upstream API is keyless, with no base-URL override. `src/config/server-confi
 - Parliament serves each `/procedures` list request from one of two orderings, so upstream offsets repeat and skip rows; a `process_type` set is acquired whole in one request and sorted by `procedure_id`.
 - Current, explicit-term, and `mandate_date` rosters are acquired completely before filtering names. Voter name resolution needs `roster_term` and never supplies historical affiliations.
 - Preserve missing fields, language provenance, recorded versus intended voters, and absent versus published-empty voter arrays. Voter entries that name no person (`person/` with no identifier, on some 2019 decisions) are left out of `voters`, `voter_counts` and `mep_position` with a notice; the published tallies stay.
-- Classify by where a value came from: a malformed identifier the caller supplied is `invalid_filter`, one inside a Parliament record is a serialization error, except a procedure cross-reference, which is left out of `procedure_ids` with a notice naming it and its record. Every `invalid_filter` names the parameter, quotes the value, lists the accepted codes or forms, and carries its own hint.
+- Classify identifiers by their source. A malformed caller identifier raises `invalid_filter`. A malformed primary record identity or invalid JSON-LD shape raises a serialization error. Omit malformed document, procedure, activity and person cross-references with a notice naming the published value and its owning record. Every `invalid_filter` names the parameter, quotes the value, lists the accepted codes or forms, and carries its own hint.
 - Keep source attribution to European Parliament Open Data, CC BY 4.0, and disclose identifier/structure normalization.
 
 ---
@@ -103,6 +107,8 @@ async handler(input, ctx) {
   return item;
 }
 ```
+
+A contract's declared `retryable` is also included in `data.retryable` for a matching failure unless the throw sets its own value.
 
 **Declare contracts inline on each tool.** The contract is part of the tool's public surface — one file should give the full picture. Don't extract a shared `errors[]` constant; per-tool repetition is the intended cost of locality.
 
@@ -224,7 +230,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging checks — env-var parity, bundle exclusions, plugin manifests and published skills (run by devcheck) |
+| `bun run lint:packaging` | Packaging checks — package author, env-var parity, bundle exclusions, plugin manifests and published skills (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -245,13 +251,13 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`mcpb pack` reads `.mcpbignore`, so exclude root development paths with anchored patterns (`/docs/`, never `docs/`). Root `skills/` remains distributable. The cleaner also strips node-gyp generator output beside `binding.gyp` (which embeds packing-machine paths) and framework build-only files, including its changelog, scripts, templates, agent docs, and config bases. Compiled `*.node` addons remain. Run packaging validation only after packing and cleanup finish.
+`mcpb pack` reads `.mcpbignore`, so anchor root development exclusions, for example `/docs/`. Root `skills/` remains distributable. Run packaging validation after packing and cleanup finish.
 
-`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips two classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs (`framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere; a `skills/` deeper in a package is runtime code and stays) and platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on. A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
+`npm run bundle` produces a stdio `.mcpb` extension for Claude Desktop. After packing, `scripts/clean-mcpb.ts` prunes dev dependencies and removes dependency agent docs, platform-specific native bindings, node-gyp build output beside `binding.gyp`, dependency build-only files, and test suites. Dependency suites include package-root `test/`, `tests/`, and `__tests__/` directories and JavaScript or TypeScript `*.test.*` and `*.spec.*` scripts. Deeper runtime directories called `tests/` or `skills/` stay in the bundle.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -305,7 +311,7 @@ import { getEuParliamentService } from '@/services/eu-parliament/eu-parliament-s
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()` and use JSON-Schema-serializable types. Input transforms advertise their input type. Output transforms are excluded.
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage

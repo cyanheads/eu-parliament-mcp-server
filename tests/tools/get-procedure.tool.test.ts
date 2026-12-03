@@ -198,16 +198,117 @@ describe('euparl_get_procedure contract', () => {
         { name: 'events', count: 2 },
         { name: 'participants', count: 2 },
         { name: 'documents', count: 2 },
+        { name: 'agenda_items', count: 0 },
       ],
       appliedFilters: { procedure_id: '2025-9001', section: 'overview', language: 'en' },
     });
     expect(data).not.toHaveProperty('events');
     expect(data).not.toHaveProperty('participants');
     expect(data).not.toHaveProperty('documents');
+    expect(data).not.toHaveProperty('agenda_items');
     expect(data).not.toHaveProperty('page');
     expect(new URL(String(fetcher.mock.calls[0]?.[0])).pathname).toBe(
       '/api/v2/procedures/2025-9001',
     );
+  });
+
+  it('pages scheduled agenda items across reordered Parliament responses', async () => {
+    const row = (date: string, point: string, kind: string) => ({
+      id: `eli/dl/event/MTG-PL-${date}-OJ-ITM-${point}`,
+      activity_date: date,
+      notation_agendaPoint: point,
+      had_activity_type: `def/ep-activities/PLENARY_${kind}`,
+      documented_by_a_realization_of: [`eli/dl/doc/OJQ-9-${date}`],
+    });
+    const rows = [
+      row('2026-11-25', 'V-61', 'VOTE'),
+      row('2024-04-10', 'V-34', 'VOTE'),
+      {
+        ...row('2024-04-10', 'D-34', 'DEBATE'),
+        occured_at_stage: 'def/stages/RDG1',
+      },
+    ];
+    installToolHttp((_url, _init, index) =>
+      envelopeResponse([
+        {
+          id: 'eli/dl/proc/2023-0131',
+          was_scheduled_in: reorder(rows, index % 2 === 1),
+        },
+      ]),
+    );
+    const input = { procedure_id: '2023-0131', section: 'agenda_items', limit: 1 } as const;
+    const first = expectSuccessTwin(await runToolContract(getProcedureTool, input));
+    expect(first.agenda_items).toEqual([
+      {
+        agenda_item_id: 'MTG-PL-2024-04-10-OJ-ITM-D-34',
+        date: '2024-04-10',
+        agenda_point: 'D-34',
+        activity_type: 'def/ep-activities/PLENARY_DEBATE',
+        stage: 'def/stages/RDG1',
+        document_ids: ['OJQ-9-2024-04-10'],
+      },
+    ]);
+    expect(first.totalCount).toBe(3);
+    const snapshot = snapshotOf(first);
+    const rest = expectSuccessTwin(
+      await runToolContract(getProcedureTool, { ...input, snapshot, offset: 1, limit: 2 }),
+    );
+    expect(rest.agenda_items).toMatchObject([{ agenda_point: 'V-34' }, { agenda_point: 'V-61' }]);
+    expect(snapshotOf(rest)).toBe(snapshot);
+    const past = expectSuccessTwin(
+      await runToolContract(getProcedureTool, { ...input, snapshot, offset: 3 }),
+    );
+    expect(past.agenda_items).toEqual([]);
+    rows.pop();
+    expectErrorTwin(
+      await runToolContract(getProcedureTool, { ...input, snapshot, offset: 1 }),
+      'snapshot_changed',
+      snapshotHint,
+    );
+  });
+
+  it('counts bare agenda references and interprets their metadata only in the agenda section', async () => {
+    const procedure_id = '2025-9001';
+    const reference = 'eli/dl/event/MTG-PL-2025-01-15-OJ-ITM-D-8';
+    for (const published of [reference, [reference]]) {
+      installToolHttp(() => envelopeResponse([{ ...procedure, was_scheduled_in: published }]));
+      const overview = expectSuccessTwin(await runToolContract(getProcedureTool, { procedure_id }));
+      expect(overview.available_sections).toContainEqual({ name: 'agenda_items', count: 1 });
+      const agenda = expectSuccessTwin(
+        await runToolContract(getProcedureTool, { procedure_id, section: 'agenda_items' }),
+      );
+      expect(agenda.agenda_items).toEqual([
+        { agenda_item_id: 'MTG-PL-2025-01-15-OJ-ITM-D-8', document_ids: [] },
+      ]);
+    }
+
+    installToolHttp(() =>
+      envelopeResponse([
+        { ...procedure, was_scheduled_in: [{ id: reference, activity_date: 42 }] },
+      ]),
+    );
+    const overview = expectSuccessTwin(await runToolContract(getProcedureTool, { procedure_id }));
+    expect(overview.available_sections).toContainEqual({ name: 'agenda_items', count: 1 });
+    const events = expectSuccessTwin(
+      await runToolContract(getProcedureTool, { procedure_id, section: 'events' }),
+    );
+    expect(events.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'EXAMPLE-1',
+        }),
+      ]),
+    );
+    const invalid = await runToolContract(getProcedureTool, {
+      procedure_id,
+      section: 'agenda_items',
+    });
+    expect(invalid.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.SerializationError,
+        message: 'Parliament returned an unexpected JSON-LD record shape.',
+      },
+    });
   });
 
   it('renders every historical participant field without joining current affiliations', async () => {
@@ -363,7 +464,7 @@ describe('euparl_get_procedure contract', () => {
     expect(data.notice).toBe('Continue with offset 125 and the returned snapshot.');
   });
 
-  it.each(['events', 'participants', 'documents'] as const)(
+  it.each(['events', 'participants', 'documents', 'agenda_items'] as const)(
     'renders a genuinely sparse empty %s collection',
     async (section) => {
       installToolHttp(() => envelopeResponse([{ id: procedure.id }]));
@@ -442,7 +543,7 @@ describe('euparl_get_procedure contract', () => {
   it.each([
     [
       { section: 'overview' as const, offset: 1 },
-      'Use offset 0 for overview, or select events, participants or documents for continuation.',
+      'Use offset 0 for overview, or select events, participants, documents or agenda_items for continuation.',
     ],
     [
       { section: 'events' as const, offset: 1 },

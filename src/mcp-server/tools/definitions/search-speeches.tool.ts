@@ -78,7 +78,7 @@ const speechSchema = z
 /** Find ninth- and tenth-term speech activities and follow published document IDs. */
 export const searchSpeechesTool = tool('euparl_search_speeches', {
   title: 'Search parliamentary speeches',
-  description: `Search term 9 or 10 speech activities (default 10), or read one with mode get and speech_id. Text and title search return metadata; include_text adds each speech's published text, speaker line and xml:lang tags, only in the selected language, at most ${pageCaps.text_speeches.maximum} search rows per call. Every row lists original_languages. Follow document_ids with euparl_search_documents mode get, then parent_document_ids, to source files. euparl_list_reference topic activity_types lists activity_type codes. Non-keyword lists run in sitting-date order, at most ${pageCaps.speeches.maximum} rows per call; keyword searches keep relevance order and can repeat or omit records across pages. Search reaches the first 10000 results; continue with page.next_offset when present, otherwise narrow the filters.`,
+  description: `Search term 9 or 10 speech activities (default 10), or read one with mode get and speech_id. Text and title search return metadata; include_text adds each speech's published text, speaker line and xml:lang tags, only in the selected language, at most ${pageCaps.text_speeches.maximum} search rows per call. Filter by original_language; rows list original_languages. Follow document_ids with euparl_search_documents mode get, then parent_document_ids, to source files. euparl_list_reference topic activity_types lists activity_type codes. Non-keyword lists run in sitting-date order, at most ${pageCaps.speeches.maximum} rows per call; keyword searches keep relevance order and can repeat or omit records across pages. Search reaches the first 10000 results; continue with page.next_offset when present, otherwise narrow the filters.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
@@ -101,6 +101,9 @@ export const searchSpeechesTool = tool('euparl_search_speeches', {
       ),
       person_id: optionalString().describe(
         'Search only: numeric MEP ID, person/ prefix or public person URI.',
+      ),
+      original_language: optionalString().describe(
+        'Search only: original speech language, an EU ISO 639-1 code in any case. language still chooses keyword and text language.',
       ),
       activity_type: optionalString().describe(
         'Search only: code from euparl_list_reference topic activity_types, any case.',
@@ -149,6 +152,14 @@ export const searchSpeechesTool = tool('euparl_search_speeches', {
       when: 'Get lacks speech_id, supplies search filters or pages; search supplies speech_id.',
       recovery:
         'Call euparl_list_reference with topic coverage, then retry the selected mode with its required identifiers.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'upstream_paging_stalled',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'An aligned speech page is short against the upstream total.',
+      recovery:
+        'Retry the same euparl tool call later; do not treat an incomplete lookup as a complete result.',
       thrownBy: 'service',
     },
     {

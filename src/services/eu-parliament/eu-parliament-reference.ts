@@ -3,7 +3,12 @@
  * @module services/eu-parliament/eu-parliament-reference
  */
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
-import { type LocalizedText, pageCaps, searchResultWindow } from './eu-parliament-normalization.js';
+import {
+  type LocalizedText,
+  languageCodes,
+  pageCaps,
+  searchResultWindow,
+} from './eu-parliament-normalization.js';
 
 /** A version's `temporal` period: start date and, unless still open, end date (both inclusive). */
 type Period = readonly [start: string, end?: string];
@@ -85,36 +90,47 @@ const politicalGroups: readonly {
   { code: 'VERTS-ALE', label: 'Verts/ALE', periods: [['1999-07-20']] },
 ];
 /**
- * Canonical input codes copied from the public OpenAPI, plus the published group codes. Country
- * lists GB, not the OpenAPI enum's UK: rosters publish and match United Kingdom members only as GB.
+ * ISO alpha-2 codes and English names for the accepted countries, verified against
+ * https://www.destatis.de/Europa/EN/Country/Country-Codes.html. Remaining spellings are query
+ * aliases. Parliament's historical roster accepts GB where its OpenAPI lists UK.
  */
+const countries: readonly (readonly [code: string, name: string, ...aliases: string[]])[] = [
+  ['BE', 'Belgium'],
+  ['BG', 'Bulgaria'],
+  ['CZ', 'Czechia', 'Czech Republic'],
+  ['DK', 'Denmark'],
+  ['DE', 'Germany'],
+  ['EE', 'Estonia'],
+  ['IE', 'Ireland'],
+  ['GR', 'Greece'],
+  ['ES', 'Spain'],
+  ['FR', 'France'],
+  ['HR', 'Croatia'],
+  ['IT', 'Italy'],
+  ['CY', 'Cyprus'],
+  ['LV', 'Latvia'],
+  ['LT', 'Lithuania'],
+  ['LU', 'Luxembourg'],
+  ['HU', 'Hungary'],
+  ['MT', 'Malta'],
+  ['NL', 'Netherlands', 'Holland'],
+  ['AT', 'Austria'],
+  ['PL', 'Poland'],
+  ['PT', 'Portugal'],
+  ['RO', 'Romania'],
+  ['SI', 'Slovenia'],
+  ['SK', 'Slovakia'],
+  ['FI', 'Finland'],
+  ['SE', 'Sweden'],
+  ['GB', 'United Kingdom', 'Great Britain', 'UK'],
+];
+const countryAliases = new Map(
+  countries.flatMap(([code, ...names]) => names.map((name) => [name.toUpperCase(), code] as const)),
+);
+/** Canonical input codes from the public OpenAPI and Parliament's published rosters and groups. */
 const codes = {
-  language: [
-    'bg',
-    'es',
-    'cs',
-    'da',
-    'de',
-    'et',
-    'el',
-    'en',
-    'fr',
-    'ga',
-    'hr',
-    'it',
-    'lv',
-    'lt',
-    'hu',
-    'mt',
-    'nl',
-    'pl',
-    'pt',
-    'ro',
-    'sk',
-    'sl',
-    'fi',
-    'sv',
-  ],
+  language: languageCodes,
+  original_language: languageCodes,
   process_type: [
     'ACI',
     'APP',
@@ -139,36 +155,7 @@ const codes = {
     'RSP',
     'GBD',
   ],
-  country: [
-    'BE',
-    'BG',
-    'CZ',
-    'DK',
-    'DE',
-    'EE',
-    'IE',
-    'GR',
-    'ES',
-    'FR',
-    'HR',
-    'IT',
-    'CY',
-    'LV',
-    'LT',
-    'LU',
-    'HU',
-    'MT',
-    'NL',
-    'AT',
-    'PL',
-    'PT',
-    'RO',
-    'SI',
-    'SK',
-    'FI',
-    'SE',
-    'GB',
-  ],
+  country: countries.map(([code]) => code),
   political_group: politicalGroups.map(({ code }) => code),
   gender: ['FEMALE', 'MALE', 'NAP', 'NKN', 'NST'],
   adopted_texts: ['TEXT_ADOPTED', 'AMENDMENT_BUDGET_EU_DRAFT', 'BUDGET_EP_DRAFT'],
@@ -252,6 +239,7 @@ const twoCodes = `${sharedLabel} names two group codes: ${gueNgl.code} (label ${
 const nameAliases = [
   ['EPP', 'PPE'],
   ['Greens/EFA', 'VERTS-ALE'],
+  ['Greens', 'VERTS-ALE'],
   ['Patriots', 'PFE'],
 ] as const;
 /** Upper-cased query spellings: each label that is not its code in upper case, then the common names. */
@@ -282,6 +270,7 @@ type CodeFamily = keyof typeof codes;
 /** The reference topic listing each family's accepted codes. */
 const codeTopics = {
   language: 'identifiers',
+  original_language: 'identifiers',
   process_type: 'procedure_types',
   country: 'mep_filters',
   political_group: 'mep_filters',
@@ -313,7 +302,9 @@ function unsupportedCode(
           candidate !== family && (codes[candidate] as readonly string[]).includes(canonical),
       )
     : undefined;
-  const rejected = `Unsupported ${parameter} filter ${JSON.stringify(value)}${source}. Accepted codes: ${codes[family].join(', ')}.`;
+  const countryNames =
+    family === 'country' ? ' English country names are accepted too, in any case.' : '';
+  const rejected = `Unsupported ${parameter} filter ${JSON.stringify(value)}${source}. Accepted codes: ${codes[family].join(', ')}.${countryNames}`;
   const rejection = (message: string, hint: string) =>
     validationError(message, { reason: 'invalid_filter', field: family, recovery: { hint } });
   if (other === undefined)
@@ -346,9 +337,12 @@ export function normalizeCode(
   roster: GroupRoster = {},
 ): string | undefined {
   if (value === undefined || value.trim() === '') return undefined;
-  let canonical = family === 'language' ? value.trim().toLowerCase() : value.trim().toUpperCase();
+  let canonical =
+    family === 'language' || family === 'original_language'
+      ? value.trim().toLowerCase()
+      : value.trim().toUpperCase();
   if (family === 'political_group') canonical = groupCode(canonical, roster);
-  if (family === 'country' && canonical === 'UK') canonical = 'GB';
+  if (family === 'country') canonical = countryAliases.get(canonical) ?? canonical;
   if (!(codes[family] as readonly string[]).includes(canonical)) {
     if (family === 'political_group')
       throw validationError(
@@ -364,6 +358,43 @@ export function normalizeCode(
     throw unsupportedCode(value.trim(), canonical, family);
   }
   return canonical;
+}
+
+/** Values of capacityRole in https://europarl.github.io/eli-ep/dsd/meps-declarations/. */
+const declarationCapacityRoles = [
+  'PRESIDENT_VICE',
+  'QUAESTOR',
+  'CHAIR_COMMITTEE',
+  'CHAIR_VICE_COMMITTEE',
+  'RAPPORTEUR',
+  'RAPPORTEUR_OPINION',
+  'RAPPORTEUR_SHADOW_REPORT',
+  'RAPPORTEUR_SHADOW_OPINION',
+  'MEMBER_NEGOTIATION_INTERINSTITUTIONAL',
+  'CHAIR_DELEGATION',
+  'CHAIR_VICE_DELEGATION',
+  'MEMBER_DELEGATION_OFFICIAL',
+];
+
+/** Validates the capacity filter against Parliament's declaration-specific role vocabulary. */
+export function normalizeDeclarationCapacityRole(value: string | undefined): string | undefined {
+  if (!value?.trim()) return undefined;
+  const code = value
+    .trim()
+    .replace(/^def\/ep-roles\//i, '')
+    .toUpperCase();
+  if (!declarationCapacityRoles.includes(code))
+    throw validationError(
+      `Unsupported capacity_role filter ${JSON.stringify(value.trim())}. Accepted codes: ${declarationCapacityRoles.join(', ')}.`,
+      {
+        reason: 'invalid_filter',
+        field: 'capacity_role',
+        recovery: {
+          hint: 'Pass one of the listed declaration capacity roles, bare or with the def/ep-roles/ prefix.',
+        },
+      },
+    );
+  return code;
 }
 /**
  * The notice every GUE/NGL selection carries: the code sent and a route to the other code the
@@ -433,6 +464,8 @@ const pageCapList = Object.values(pageCaps)
  * early-2019 sittings are sparse (2019-01-15 to 01-31, 02-12, 02-13, 03-13 and 03-26 return 404).
  */
 export const firstDecisionSitting = '2019-01-14';
+/** First calendar year with published sitting and vote-item records. */
+export const firstSittingYear = 2014;
 /**
  * How a decision label writes a document identifier, for `label_contains`. Measured 2026-11-13 on
  * the 2022-05-04 and 2022-05-05 decisions: every A-, B- and C- vote-item document that labels cite
@@ -468,10 +501,10 @@ export function referenceEntries(
       );
     case 'mep_filters':
       return [
-        ...rows(
-          codes.country,
-          'country; ISO alpha-2; case-insensitive input; UK→GB, the code Parliament publishes and matches for United Kingdom members, on historical rosters only.',
-        ),
+        ...countries.map(([code, name, ...aliases]) => ({
+          code,
+          description: `country; ISO alpha-2 or ${listed([name, ...aliases])}, any case.${code === 'GB' ? ' UK→GB; Parliament publishes and matches GB on historical rosters only.' : ''}`,
+        })),
         ...politicalGroups.map(({ code, label, periods }) => {
           const spellings = [
             ...(label === code || label === sharedLabel ? [] : [label]),
@@ -537,11 +570,11 @@ export function referenceEntries(
         {
           code: 'documents',
           description:
-            'Only adopted texts support keyword document search, MEP declarations a title search only. Committee filters are unavailable. Files are linked, never downloaded or parsed. MEP declarations on awareness of conflicts of interest filter by person_id, related_process_id, title, year, term and awareness_of_conflict; Parliament matches no declaration for a member within a term, so term and person_id are not combined.',
+            'Only adopted texts support keyword document search, MEP declarations a title search only. Committee document search has no committee selector. Files are linked, never downloaded or parsed. MEP declarations on awareness of conflicts of interest filter by person_id, related_process_id, title, year, term, awareness_of_conflict, committee and capacity_role; Parliament matches no declaration for a member within a term, so term and person_id are not combined.',
         },
         {
           code: 'speeches',
-          description: `Ninth- and tenth-term speech metadata and source links; search defaults to term 10. Search returns at most ${pageCaps.speeches.maximum} rows per call, ${pageCaps.keyword_speeches.maximum} with text or title keywords. Term-9 records start in July 2021; earlier term-9 sitting dates return none. Published labels are not transcripts; include_text returns the text Parliament publishes for each speech in the selected language only, with no fallback, and at most ${pageCaps.text_speeches.maximum} search rows per call. Term-10 machine-translated blocks are tagged {source}-t-{target}-mtec, while term-9 translations carry only the target code, so original_languages says whose words a text is. Coverage is not guaranteed for other terms.`,
+          description: `Ninth- and tenth-term speech metadata and source links; search defaults to term 10. Search returns at most ${pageCaps.speeches.maximum} rows per call, ${pageCaps.keyword_speeches.maximum} with text or title keywords. Term-9 records start in July 2021; earlier term-9 sitting dates return none. original_language filters by the language the speech was given in; language chooses keyword and text language. Published labels are not transcripts; include_text returns the text Parliament publishes for each speech in the selected language only, with no fallback, and at most ${pageCaps.text_speeches.maximum} search rows per call. Term-10 machine-translated blocks are tagged {source}-t-{target}-mtec, while term-9 translations carry only the target code, so original_languages says whose words a text is. Coverage is not guaranteed for other terms.`,
         },
         {
           code: 'meps',
@@ -550,7 +583,7 @@ export function referenceEntries(
         },
         {
           code: 'votes',
-          description: `Discover sittings, list the agenda items or vote items of a sitting or page its compact decisions, read a rich decision, then page recorded or intended positions. Sittings data starts in 2014; earlier years return no sittings. Agenda items come from Parliament's published agenda, available from the 2024-12-16 sitting on and for the weeks of 2023-07-10 and 2024-04-22; other earlier sittings, upcoming sittings whose agenda is not yet published, and dates with no sitting all return none. Agendas change until the sitting and a moved item changes ID; their procedure_ids and document_ids lead to procedure and document detail, while agenda item IDs are not vote_item_id values. Vote items carry titles, report documents and procedures from 2014; through 2023 their titles are published in French (some also in a combined mul text) and they publish no decision links, so decision_count is absent and vote_item_id selects none of their decisions. Decision records start with the ${firstDecisionSitting} sitting: earlier sittings list but return no decisions, and not every later sitting has them. Names require explicit roster_term and reflect that published roster, never historical affiliation. A rich decision with breakdown adds its recorded voters tallied by the group and country the roster for the sitting date publishes; decisions that do not publish all three recorded voter arrays (hand votes) or whose arrays name no person (early-2019 roll calls) get none.`,
+          description: `Discover sittings, list the agenda items or vote items of a sitting or page its compact decisions, read a rich decision, then page recorded or intended positions. Sittings data starts in ${firstSittingYear}; earlier years return no sittings. Agenda items come from Parliament's published agenda, available from the 2024-12-16 sitting on and for the weeks of 2023-07-10 and 2024-04-22; other earlier sittings, upcoming sittings whose agenda is not yet published, and dates with no sitting all return none. Agendas change until the sitting and a moved item changes ID; their procedure_ids and document_ids lead to procedure and document detail, while agenda item IDs are not vote_item_id values. Vote items carry titles, report documents and procedures from ${firstSittingYear}; through 2023 their titles are published in French (some also in a combined mul text) and they publish no decision links, so decision_count is absent and vote_item_id selects none of their decisions. Decision records start with the ${firstDecisionSitting} sitting: earlier sittings list but return no decisions, and not every later sitting has them. Names require explicit roster_term and reflect that published roster, never historical affiliation. A rich decision with breakdown adds its recorded voters tallied by the group and country the roster for the sitting date publishes; decisions that do not publish all three recorded voter arrays (hand votes) or whose arrays name no person (early-2019 roll calls) get none.`,
         },
         {
           code: 'paging',

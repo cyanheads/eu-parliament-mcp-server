@@ -11,7 +11,67 @@ import {
 const groupCodes =
   'ALDE, ARC, ARE, AUCUN, C, CD, CDI, CG, COM, CTDI, DE, DEP, DR, ECR, ED, EDD, EDN, EFD, EFDD, ELDR, ENF, ESN, FE, GUE, GUE-NGL, I-EDN, ID, IND-DEM, ITS, L, LDR, NI, PFE, PPE, PPE-DE, PSE, RDE, RENEW, S, S-D, TDI, THE-LEFT, UEN, UPE, V, VERTS-ALE';
 
+const countries = [
+  ['BE', 'Belgium'],
+  ['BG', 'Bulgaria'],
+  ['CZ', 'Czechia'],
+  ['DK', 'Denmark'],
+  ['DE', 'Germany'],
+  ['EE', 'Estonia'],
+  ['IE', 'Ireland'],
+  ['GR', 'Greece'],
+  ['ES', 'Spain'],
+  ['FR', 'France'],
+  ['HR', 'Croatia'],
+  ['IT', 'Italy'],
+  ['CY', 'Cyprus'],
+  ['LV', 'Latvia'],
+  ['LT', 'Lithuania'],
+  ['LU', 'Luxembourg'],
+  ['HU', 'Hungary'],
+  ['MT', 'Malta'],
+  ['NL', 'Netherlands'],
+  ['AT', 'Austria'],
+  ['PL', 'Poland'],
+  ['PT', 'Portugal'],
+  ['RO', 'Romania'],
+  ['SI', 'Slovenia'],
+  ['SK', 'Slovakia'],
+  ['FI', 'Finland'],
+  ['SE', 'Sweden'],
+  ['GB', 'United Kingdom'],
+] as const;
+
 describe('Parliament reference codes', () => {
+  it.each(countries)('accepts the exact country code %s with mixed case and spaces', (code) => {
+    expect(normalizeCode(` ${code.slice(0, 1).toLowerCase()}${code.slice(1)} `, 'country')).toBe(
+      code,
+    );
+  });
+  it.each(countries)('resolves country %s from its English name %s', (code, name) => {
+    expect(normalizeCode(` ${name.toLowerCase()} `, 'country')).toBe(code);
+    expect(
+      referenceEntries('mep_filters').find((entry) => entry.code === code)?.description,
+    ).toContain(name);
+  });
+  it.each([
+    ['Czech Republic', 'CZ'],
+    ['Holland', 'NL'],
+    ['Great Britain', 'GB'],
+  ])('resolves the alternate country name %s to %s', (name, code) => {
+    expect(normalizeCode(name, 'country')).toBe(code);
+    expect(
+      referenceEntries('mep_filters').find((entry) => entry.code === code)?.description,
+    ).toContain(name);
+  });
+  it('treats blank country and group filters as unset and rejects partial spellings', () => {
+    expect(normalizeCode(' ', 'country')).toBeUndefined();
+    expect(normalizeCode('', 'political_group')).toBeUndefined();
+    expect(() => normalizeCode('Germ', 'country')).toThrow('Unsupported country filter "Germ"');
+    expect(() => normalizeCode('Gree', 'political_group')).toThrow(
+      'Unsupported political_group filter "Gree"',
+    );
+  });
   it.each([
     ['S&D', 'S-D'],
     ['Verts/ALE', 'VERTS-ALE'],
@@ -20,6 +80,8 @@ describe('Parliament reference codes', () => {
     ['Renew', 'RENEW'],
     [' epp ', 'PPE'],
     [' greens/efa ', 'VERTS-ALE'],
+    ['Greens', 'VERTS-ALE'],
+    [' greens ', 'VERTS-ALE'],
     [' Gue/Ngl ', 'THE-LEFT'],
     [' patriots ', 'PFE'],
   ])('normalizes political group alias %s', (input, expected) => {
@@ -139,7 +201,7 @@ describe('Parliament reference codes', () => {
     }
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toBe(
-      `Unsupported political_group filter "bogus". Accepted codes: ${groupCodes}. Published labels (Aucun, GUE/NGL, IND/DEM, PfE, Renew, S&D, The Left, Verts/ALE) and the aliases EPP, Greens/EFA, and Patriots are accepted too, in any case.`,
+      `Unsupported political_group filter "bogus". Accepted codes: ${groupCodes}. Published labels (Aucun, GUE/NGL, IND/DEM, PfE, Renew, S&D, The Left, Verts/ALE) and the aliases EPP, Greens/EFA, Greens, and Patriots are accepted too, in any case.`,
     );
     expect(error).toMatchObject({
       data: {
@@ -167,7 +229,7 @@ describe('Parliament reference codes', () => {
     expect(row('NI')?.description).toContain('versions from 1953-06-23;');
     expect(row('IND-DEM')?.label).toEqual({ value: 'IND/DEM', language: 'mul' });
     expect(row('PFE')?.description).toContain('also PfE and Patriots');
-    expect(row('VERTS-ALE')?.description).toContain('also Verts/ALE and Greens/EFA');
+    expect(row('VERTS-ALE')?.description).toContain('also Verts/ALE, Greens/EFA, and Greens');
     expect(row('THE-LEFT')?.description).toContain(
       'GUE/NGL selects it on term 9 and later, the current roster and dates after 2020-12-18;',
     );
@@ -239,7 +301,7 @@ describe('Parliament reference codes', () => {
     [
       'country',
       'XX',
-      'Unsupported country filter "XX". Accepted codes: BE, BG, CZ, DK, DE, EE, IE, GR, ES, FR, HR, IT, CY, LV, LT, LU, HU, MT, NL, AT, PL, PT, RO, SI, SK, FI, SE, GB.',
+      'Unsupported country filter "XX". Accepted codes: BE, BG, CZ, DK, DE, EE, IE, GR, ES, FR, HR, IT, CY, LV, LT, LU, HU, MT, NL, AT, PL, PT, RO, SI, SK, FI, SE, GB. English country names are accepted too, in any case.',
       'Call euparl_list_reference with topic mep_filters for every accepted code, then retry country with one of them.',
     ],
     [
@@ -378,7 +440,7 @@ describe('Parliament reference codes', () => {
     const coverage = (code: string) =>
       referenceEntries('coverage').find((item) => item.code === code)?.description;
     expect(coverage('documents')).toContain(
-      'MEP declarations on awareness of conflicts of interest filter by person_id, related_process_id, title, year, term and awareness_of_conflict; Parliament matches no declaration for a member within a term, so term and person_id are not combined.',
+      'MEP declarations on awareness of conflicts of interest filter by person_id, related_process_id, title, year, term, awareness_of_conflict, committee and capacity_role; Parliament matches no declaration for a member within a term, so term and person_id are not combined.',
     );
     const paging = coverage('paging');
     for (const expected of [

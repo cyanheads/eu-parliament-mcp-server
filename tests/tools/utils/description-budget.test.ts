@@ -17,12 +17,10 @@ import { searchMepsTool } from '../../../src/mcp-server/tools/definitions/search
 import { searchSpeechesTool } from '../../../src/mcp-server/tools/definitions/search-speeches.tool.js';
 
 /**
- * UTF-8 bytes of description text allowed across the nine tools, in default clamp mode. Set to
- * the 52,960 B the description pass left, rounded up to the next 500 B; the pass started from
- * 71,318 B. A change that needs more text raises this deliberately rather than letting the
- * catalog grow unnoticed.
+ * UTF-8 byte ceiling for description text across the nine tools in default clamp mode, rounded
+ * up to the next 500 B. Raise it deliberately when a change needs more text.
  */
-const descriptionCeilingBytes = 53_000;
+const descriptionCeilingBytes = 54_000;
 
 const definitions = [
   listReferenceTool,

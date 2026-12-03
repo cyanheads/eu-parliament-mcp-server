@@ -57,6 +57,83 @@ import {
 } from '../../helpers/eu-parliament-fixtures.js';
 
 describe('Parliament normalization', () => {
+  it('preserves good document links across speeches, documents, vote items and agenda items', () => {
+    const notices: string[] = [];
+    const documents = ['eli/dl/doc/DOC-1', { id: 'eli/dl/doc/' }, 'eli/dl/doc/DOC-2'];
+    const procedure = 'eli/dl/proc/2021-0106';
+    expect(
+      normalizeSpeech(
+        speechSchema.parse({
+          id: 'eli/dl/event/S-1',
+          had_participation: {
+            id: 'participation/1',
+            had_participant_person: ['person/bad', 'person/7'],
+          },
+          recorded_in_a_realization_of: documents,
+        }),
+        'en',
+        notices,
+      ),
+    ).toMatchObject({
+      participants: [{ person_ids: ['7'] }],
+      document_ids: ['DOC-1', 'DOC-2'],
+    });
+    expect(
+      normalizeDocument(
+        documentSchema.parse({
+          id: 'eli/dl/doc/DOC-0',
+          is_part_of: documents,
+          adopts: { id: 'eli/dl/doc/' },
+          based_on: documents,
+          is_about: procedure,
+        }),
+        'en',
+        notices,
+      ),
+    ).toMatchObject({
+      parent_document_ids: ['DOC-1', 'DOC-2'],
+      adopted_document_ids: [],
+      based_on_document_ids: ['DOC-1', 'DOC-2'],
+      procedure_ids: ['2021-0106'],
+    });
+    expect(
+      normalizeVoteItem(
+        voteItemSchema.parse({
+          id: 'eli/dl/event/V-1',
+          based_on_a_realization_of: documents,
+          recorded_in_a_realization_of: documents,
+          inverse_consists_of: { id: procedure, consists_of: 'eli/dl/event/V-1' },
+        }),
+        'en',
+        notices,
+      ),
+    ).toMatchObject({
+      document_ids: ['DOC-1', 'DOC-2'],
+      recording_document_ids: ['DOC-1', 'DOC-2'],
+      procedure_ids: ['2021-0106'],
+    });
+    expect(
+      normalizeAgendaItem(
+        agendaRecordSchema.parse({
+          id: 'eli/dl/event/A-1',
+          based_on_a_realization_of: documents,
+          inverse_was_scheduled_in: procedure,
+        }),
+        undefined,
+        'en',
+        notices,
+      ),
+    ).toMatchObject({ document_ids: ['DOC-1', 'DOC-2'], procedure_ids: ['2021-0106'] });
+    expect(notices).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('"person/bad" on participation/1'),
+        ...['S-1', 'DOC-0', 'V-1', 'A-1'].map((owner) =>
+          expect.stringContaining(`"eli/dl/doc/" on ${owner}`),
+        ),
+      ]),
+    );
+  });
+
   it.each(['5144', 'org/5144', 'https://data.europarl.europa.eu/org/5144', ' 5144 '])(
     'canonicalizes supported organization identity %s',
     (id) => {
@@ -326,10 +403,11 @@ describe('Parliament normalization', () => {
   const placeholderNotice =
     'Parliament publishes voter entries that name no person (person/ with no identifier) on some decisions; they are left out of voters, voter_counts and mep_position, and favor, against and abstention keep the published tallies.';
   it('leaves voter entries naming no person out of every voter list, keeping the published tallies', () => {
-    expect(decisionVoters(placeholderDecision, 'favor')).toEqual([]);
-    expect(decisionVoters(placeholderDecision, 'against')).toEqual([]);
-    expect(decisionVoters(placeholderDecision, 'abstention')).toEqual([]);
-    expect(decisionVoters(placeholderDecision, 'intended_favor')).toBeUndefined();
+    const notices: string[] = [];
+    expect(decisionVoters(placeholderDecision, 'favor', notices)).toEqual([]);
+    expect(decisionVoters(placeholderDecision, 'against', notices)).toEqual([]);
+    expect(decisionVoters(placeholderDecision, 'abstention', notices)).toEqual([]);
+    expect(decisionVoters(placeholderDecision, 'intended_favor', notices)).toBeUndefined();
     expect(
       decisionVoters(
         decisionSchema.parse({
@@ -342,9 +420,10 @@ describe('Parliament normalization', () => {
           ],
         }),
         'favor',
+        notices,
       ),
     ).toEqual(['124867', '197394']);
-    const notices: string[] = [];
+    expect(notices).toEqual([]);
     expect(normalizeDecisionSummary(placeholderDecision, 'en', notices, '124867')).toMatchObject({
       decision_id: 'MTG-PL-2019-01-14-DEC-100087',
       favor: 143,
@@ -790,13 +869,15 @@ describe('Parliament normalization', () => {
   });
   it('separates all recorded/intended voter arrays and unavailable versus published empty', () => {
     const raw = decisionSchema.parse(decisionRecord);
-    expect(decisionVoters(raw, 'favor')).toEqual(['900000001', '900000002']);
-    expect(decisionVoters(raw, 'against')).toEqual(['900000003']);
-    expect(decisionVoters(raw, 'abstention')).toEqual([]);
-    expect(decisionVoters(raw, 'intended_favor')).toEqual(['900000004']);
-    expect(decisionVoters(raw, 'intended_against')).toEqual(['900000005']);
-    expect(decisionVoters(raw, 'intended_abstention')).toEqual(['900000006']);
-    expect(decisionVoters(decisionSchema.parse({ id: raw.id }), 'favor')).toBeUndefined();
+    const notices: string[] = [];
+    expect(decisionVoters(raw, 'favor', notices)).toEqual(['900000001', '900000002']);
+    expect(decisionVoters(raw, 'against', notices)).toEqual(['900000003']);
+    expect(decisionVoters(raw, 'abstention', notices)).toEqual([]);
+    expect(decisionVoters(raw, 'intended_favor', notices)).toEqual(['900000004']);
+    expect(decisionVoters(raw, 'intended_against', notices)).toEqual(['900000005']);
+    expect(decisionVoters(raw, 'intended_abstention', notices)).toEqual(['900000006']);
+    expect(decisionVoters(decisionSchema.parse({ id: raw.id }), 'favor', notices)).toBeUndefined();
+    expect(notices).toEqual([]);
     expect(normalizeDecisionSummary(raw)).toMatchObject({ favor: 2, against: 1, abstention: 0 });
     expect(normalizeDecisionSummary(raw)).not.toHaveProperty('attendees');
     expect(normalizeDecision(raw, 'fr', [])).toMatchObject({
@@ -1147,21 +1228,29 @@ describe('MEP declaration rows and relations', () => {
       ),
     ).toEqual({ capacities: [{ person_ids: ['4'] }] });
   });
-  it('fails a declaration whose participation carries a malformed person as a serialization failure', () => {
-    expect(() =>
+  it('keeps valid people and version links when a declaration contains malformed references', () => {
+    const notices: string[] = [];
+    expect(
       declarationRelations(
         declarationFamilySchema.parse({
           id: 'eli/dl/doc/DCI-1',
-          workHadParticipation: [participation(['person/12x'])],
+          workHadParticipation: [participation(['person/12x', 'person/4'])],
+          previousVersion: [{ id: 'eli/dl/doc/DCI-2' }, 'eli/dl/doc/'],
+          inverse_previousVersion: 'eli/dl/doc/',
         }),
         'DCI-1',
-        [],
+        notices,
       ),
-    ).toThrow(
-      expect.objectContaining({
-        code: JsonRpcErrorCode.SerializationError,
-        message: expect.stringContaining('malformed person identifier'),
-      }),
+    ).toEqual({
+      capacities: [{ person_ids: ['4'] }],
+      previous_version_ids: ['DCI-2'],
+      superseded_by_ids: [],
+    });
+    expect(notices).toEqual(
+      expect.arrayContaining([
+        expect.stringContaining('"person/12x" on DCI-1'),
+        expect.stringContaining('"eli/dl/doc/" on DCI-1'),
+      ]),
     );
   });
   it('adds what a declaration declares and its family relations to document detail, and nothing to other works', () => {
@@ -1209,13 +1298,6 @@ describe('procedure cross-references', () => {
       message: `Parliament returned a record with a malformed ${noun} identifier ${JSON.stringify(value)}.`,
       data: { retryable: false },
     });
-  const capacityRow = (person: string) =>
-    declarationRowSchema.parse({
-      ...declarationRow,
-      workHadParticipation: [
-        { ...declarationRow.workHadParticipation[0], had_participant_person: [person] },
-      ],
-    });
   it.each([
     [
       'an adopted-text row identifier',
@@ -1244,30 +1326,6 @@ describe('procedure cross-references', () => {
       'DCI 1',
     ],
     [
-      'a declaration capacity person',
-      () => normalizeDeclarationRow(capacityRow('person/12x'), 'en', []),
-      'person',
-      'person/12x',
-    ],
-    [
-      'a declaration version link',
-      () =>
-        declarationRelations(
-          declarationFamilySchema.parse({
-            id: 'eli/dl/doc/DCI-1',
-            workHadParticipation: {
-              had_participant_person: 'person/1',
-              inCapacityOf: { capacityActivity: procedure },
-            },
-            previousVersion: 'eli/dl/doc/DCI 0',
-          }),
-          'DCI-1',
-          [],
-        ),
-      'document',
-      'eli/dl/doc/DCI 0',
-    ],
-    [
       'a document detail identity',
       () =>
         normalizeDocument(
@@ -1279,21 +1337,6 @@ describe('procedure cross-references', () => {
       'eli/dl/doc/TA 1',
     ],
     [
-      'a document detail parent',
-      () =>
-        normalizeDocument(
-          documentSchema.parse({
-            id: 'eli/dl/doc/TA-1',
-            is_about: procedure,
-            is_part_of: 'eli/dl/doc/TA 0',
-          }),
-          'en',
-          [],
-        ),
-      'document',
-      'eli/dl/doc/TA 0',
-    ],
-    [
       'a vote item identity',
       () =>
         normalizeVoteItem(
@@ -1303,21 +1346,6 @@ describe('procedure cross-references', () => {
         ),
       'activity',
       'eli/dl/event/VOT 1',
-    ],
-    [
-      'a vote item report',
-      () =>
-        normalizeVoteItem(
-          voteItemSchema.parse({
-            id: 'eli/dl/event/VOT-1',
-            inverse_consists_of: { id: procedure, consists_of: 'eli/dl/event/VOT-1' },
-            based_on_a_realization_of: 'eli/dl/doc/A 1',
-          }),
-          'en',
-          [],
-        ),
-      'document',
-      'eli/dl/doc/A 1',
     ],
     [
       'an agenda item identity',
@@ -1335,29 +1363,13 @@ describe('procedure cross-references', () => {
       'eli/dl/event/OJ 1',
     ],
     [
-      'an agenda item document',
-      () =>
-        normalizeAgendaItem(
-          agendaRecordSchema.parse({
-            id: 'eli/dl/event/OJ-1',
-            inverse_was_scheduled_in: procedure,
-            based_on_a_realization_of: ['eli/dl/doc/A-1', 'eli/dl/doc/A 2'],
-          }),
-          undefined,
-          'en',
-          [],
-        ),
-      'document',
-      'eli/dl/doc/A 2',
-    ],
-    [
       'a procedure record identity',
       () => normalizeProcedure(procedureSchema.parse({ id: 'eli/dl/proc/2023-02735' }), 'en', []),
       'procedure',
       'eli/dl/proc/2023-02735',
     ],
   ] as const)(
-    'fails %s as a Parliament serialization failure on a path that reads procedures',
+    'fails %s as a Parliament serialization failure even when the record also reads procedure links',
     (_label, run, noun, value) => {
       expect(run).toThrow(malformed(noun, value));
     },

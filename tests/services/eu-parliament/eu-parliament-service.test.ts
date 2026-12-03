@@ -39,6 +39,98 @@ const makeService = (fetcher: typeof fetch, now?: () => number) =>
 const questionRow = (id: string) => ({ id: `eli/dl/doc/${id}`, identifier: id });
 
 describe('Parliament domain workflows', () => {
+  describe.each(['speeches', 'adopted_texts', 'mep_declarations'] as const)(
+    'aligned %s acquisition',
+    (family) => {
+      const rows = (offset: number, count: number) =>
+        Array.from({ length: count }, (_, index) => ({
+          id: `eli/dl/${family === 'speeches' ? 'event' : 'doc'}/ROW-${offset + index}`,
+        }));
+      const search = (service: EuParliamentService, offset: number, limit: number) =>
+        family === 'speeches'
+          ? service.searchSpeeches({ offset, limit, term: 9 }, context())
+          : service.searchDocuments({ source: family, offset, limit }, context());
+
+      it.each([
+        { offset: 150, terminal: 200, count: 20, total: 220, returned: 70, response: 200 },
+        { offset: 220, terminal: 200, count: 20, total: 220, returned: 0, response: 200 },
+        { offset: 300, terminal: 300, count: 0, total: 220, returned: 0, response: 200 },
+        { offset: 150, terminal: 200, count: 20, total: undefined, returned: 70, response: 200 },
+        { offset: 150, terminal: 200, count: 0, total: undefined, returned: 50, response: 204 },
+        { offset: 0, terminal: 0, count: 0, total: undefined, returned: 0, response: 404 },
+      ])('keeps legitimate termination with $returned rows at offset $offset', async (scenario) => {
+        const offsets: number[] = [];
+        const service = makeService(async (url) => {
+          const offset = Number(new URL(String(url)).searchParams.get('offset'));
+          offsets.push(offset);
+          if (offset === scenario.terminal && scenario.response !== 200)
+            return new Response(null, { status: scenario.response });
+          return Response.json({
+            data: rows(offset, offset === scenario.terminal ? scenario.count : 100),
+            meta: { total: scenario.total },
+          });
+        });
+
+        const result = await search(service, scenario.offset, 100);
+        expect(result.data).toMatchObject({
+          page: { offset: scenario.offset, returned: scenario.returned, has_more: false },
+        });
+        expect(result.data).not.toHaveProperty('page.next_offset');
+        expect(offsets).toEqual(scenario.offset === 150 ? [100, 200] : [scenario.terminal]);
+      });
+
+      it('keeps the capped search-window boundary at the final complete page', async () => {
+        const offsets: number[] = [];
+        const service = makeService(async (url) => {
+          const offset = Number(new URL(String(url)).searchParams.get('offset'));
+          offsets.push(offset);
+          return Response.json({ data: rows(offset, 100), meta: { total: 10_000 } });
+        });
+
+        const result = await search(service, 9900, 200);
+        expect(result.data).toMatchObject({
+          page: { offset: 9900, returned: 100, has_more: true },
+        });
+        expect(result.data).not.toHaveProperty('page.next_offset');
+        expect(result.enrichment).not.toHaveProperty('totalCount');
+        expect(result.enrichment.notice).toContain('10000-result search window is exhausted');
+        expect(offsets).toEqual([9900]);
+      });
+
+      it.each([
+        { start: 0, last: 0, length: 0, total: 600, status: 200 },
+        { start: 0, last: 0, length: 20, total: 600, status: 200, limit: 10 },
+        { start: 0, last: 0, length: 20, total: 10_000, status: 200, limit: 10 },
+        { start: 150, last: 200, length: 20, total: 600, status: 200 },
+        { start: 150, last: 200, length: 0, total: 600, status: 404 },
+        { start: 150, last: 200, length: 0, total: 10_000, status: 204 },
+        { start: 150, last: 200, length: 20, total: 10_000, status: 200 },
+      ])(
+        'rejects contradictory aligned read at $last (HTTP $status, total $total)',
+        async (scenario) => {
+          const offsets: number[] = [];
+          const service = makeService(async (url) => {
+            const offset = Number(new URL(String(url)).searchParams.get('offset'));
+            offsets.push(offset);
+            if (offset === scenario.last && scenario.status !== 200)
+              return new Response(null, { status: scenario.status });
+            return Response.json({
+              data: rows(offset, offset === scenario.last ? scenario.length : 100),
+              meta: { total: offset === 100 || scenario.start === 0 ? scenario.total : undefined },
+            });
+          });
+
+          await expect(
+            search(service, scenario.start, scenario.limit ?? 100),
+          ).rejects.toMatchObject({
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            data: { reason: 'upstream_paging_stalled', retryable: false },
+          });
+          expect(offsets).toEqual(scenario.start === 0 ? [0] : [100, 200]);
+        },
+      );
+    },
+  );
   it.each(['documents', 'speeches'] as const)(
     'walks 500 %s once with changing caller limits and fixed sorted geometry',
     async (family) => {
@@ -165,21 +257,36 @@ describe('Parliament domain workflows', () => {
         );
       },
     );
-    it('sends at most five aligned requests for any offset and limit, four from an aligned offset', async () => {
-      const offsets = [0, 1, 50, 99, 100, 101, 150, 199, 4321, 9599, 9600, 9601, 9650, 9700, 9999];
-      const limits = [1, 20, 99, 100, 101, 399, 400, 401, 1000, 9999, 10_000, 9007199254740991];
-      let most = 0;
-      for (const offset of offsets)
+    it.each([
+      [0, 4],
+      [1, 5],
+      [50, 5],
+      [99, 5],
+      [100, 4],
+      [101, 5],
+      [150, 5],
+      [199, 5],
+      [4321, 5],
+      [9599, 5],
+      [9600, 4],
+      [9601, 4],
+      [9650, 4],
+      [9700, 3],
+      [9999, 1],
+    ] as const)(
+      'bounds aligned acquisition at offset %i to at most %i requests',
+      async (offset, maximum) => {
+        const limits = [1, 20, 99, 100, 101, 399, 400, 401, 1000, 9999, 10_000, 9007199254740991];
+        let most = 0;
         for (const limit of limits) {
           const { service, queries } = fullTerm();
           await service.searchSpeeches({ offset, limit }, context());
-          expect(queries.length, `offset ${offset}, limit ${limit}`).toBeLessThanOrEqual(
-            offset % 100 === 0 ? 4 : 5,
-          );
+          expect(queries.length, `offset ${offset}, limit ${limit}`).toBeLessThanOrEqual(maximum);
           most = Math.max(most, queries.length);
         }
-      expect(most).toBe(5);
-    });
+        expect(most).toBe(maximum);
+      },
+    );
     it('keeps a keyword search to one unsorted request at its 1000-row bound', async () => {
       const { service, queries } = fullTerm();
       const result = await service.searchSpeeches({ text: 'budget', limit: 3000 }, context());
@@ -634,7 +741,11 @@ describe('Parliament domain workflows', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it.each([
-    ['speeches', 10000, 'Narrow text, title, person_id, activity_type or sitting dates.'],
+    [
+      'speeches',
+      10000,
+      'Narrow text, title, person_id, original_language, activity_type or sitting dates.',
+    ],
     ['procedures', 10000, 'Narrow process_type to retrieve a smaller procedure set.'],
     [
       'adopted_texts',
@@ -1010,7 +1121,7 @@ describe('Parliament domain workflows', () => {
       'eli/dl/event/MTG-PL-2024-01-15-SPEECH-',
       (service: EuParliamentService) =>
         service.searchSpeeches({ offset: 9999, limit: 1 }, context()),
-      'Narrow text, title, person_id, activity_type or sitting dates.',
+      'Narrow text, title, person_id, original_language, activity_type or sitting dates.',
     ],
   ] as const)(
     'names the %s narrowing filters in the notice at the window edge',
@@ -1771,7 +1882,7 @@ describe('Parliament domain workflows', () => {
       return { ...result.data, enrichment: result.enrichment };
     };
     const repeatOmit =
-      'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict or work_type to 100 or fewer, which arrive whole in one request.';
+      'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role to 100 or fewer, which arrive whole in one request.';
 
     it.each([
       ['no filter', {}, {}, {}],
@@ -1986,7 +2097,7 @@ describe('Parliament domain workflows', () => {
         data: {
           reason: 'invalid_filter',
           recovery: {
-            hint: 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict or work_type. Restart paging at offset 0 after narrowing.',
+            hint: 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role. Restart paging at offset 0 after narrowing.',
           },
         },
       });
@@ -1998,7 +2109,7 @@ describe('Parliament domain workflows', () => {
       expect(none.items).toEqual([]);
       expect(none.enrichment.totalCount).toBe(0);
       expect(none.enrichment.notice).toBe(
-        'No MEP declarations matched. Remove a named filter, or select by person_id or related_process_id; title matches the member name, capacity, committee and procedure a declaration title carries.',
+        'No MEP declarations matched. Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.',
       );
       // Parliament answers a page past a member's 46 declarations with a 204 and no total.
       const past = await search(declarations(pool.slice(0, 46)).fetcher, { offset: 100 });
@@ -2216,21 +2327,6 @@ describe('Parliament domain workflows', () => {
             ]),
         ],
         [
-          'a malformed capacity person',
-          () =>
-            envelopeResponse([
-              {
-                ...awareDeclarationFamilyRecord,
-                workHadParticipation: [
-                  {
-                    ...awareDeclarationFamilyRecord.workHadParticipation[0],
-                    had_participant_person: ['person/not-a-member'],
-                  },
-                ],
-              },
-            ]),
-        ],
-        [
           'a network failure',
           () => {
             throw new TypeError('fetch failed');
@@ -2249,6 +2345,34 @@ describe('Parliament domain workflows', () => {
           expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([genericUrl, familyUrl]);
         },
       );
+
+      it('keeps usable capacities and versions from a family record with a malformed link', async () => {
+        const fetcher = declarationFetch(() =>
+          envelopeResponse([
+            {
+              ...awareDeclarationFamilyRecord,
+              workHadParticipation: [
+                {
+                  ...awareDeclarationFamilyRecord.workHadParticipation[0],
+                  had_participant_person: ['person/not-a-member', 'person/124760'],
+                },
+              ],
+              previousVersion: ['eli/dl/doc/', 'eli/dl/doc/DCI-1'],
+            },
+          ]),
+        );
+        const result = await get(fetcher);
+        expect(detail(result)).toMatchObject({
+          ...generic,
+          capacities: [{ person_ids: ['124760'] }],
+          previous_version_ids: ['DCI-1'],
+        });
+        expect(result.enrichment.notice).toContain(
+          '"person/not-a-member" on DCI-124760-2024-12-17-425114',
+        );
+        expect(result.enrichment.notice).toContain('"eli/dl/doc/" on DCI-124760-2024-12-17-425114');
+        expect(fetcher.mock.calls.map(([url]) => String(url))).toEqual([genericUrl, familyUrl]);
+      });
 
       it('answers the generic declaration fields when the deadline passes during the declaration read', async () => {
         let now = 0;

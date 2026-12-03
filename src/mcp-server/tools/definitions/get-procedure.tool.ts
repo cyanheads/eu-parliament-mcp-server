@@ -37,7 +37,7 @@ const eventSchema = z
     sitting_ids: z
       .array(z.string().describe('Sitting ID.'))
       .describe(
-        `Scheduled sitting relations, sorted. When absent, the vote-event date selects the sitting for euparl_get_plenary_votes decisions with vote_item_id or document_id. Older sittings publish vote items without decision links and decisions without report relations, so neither filter matches there: list the sitting's vote items with mode vote_items, or match label_contains to the report citation (${labelCitation}) or to words of the vote item's title in the title's language (decision records start with the ${firstDecisionSitting} sitting).`,
+        `Scheduled sitting relations, sorted. Section agenda_items gives the procedure's scheduled dates. When sitting relations are absent, the vote-event date selects the sitting for euparl_get_plenary_votes decisions with vote_item_id or document_id. Older sittings publish vote items without decision links and decisions without report relations, so neither filter matches there: list the sitting's vote items with mode vote_items, or match label_contains to the report citation (${labelCitation}) or to words of the vote item's title in the title's language (decision records start with the ${firstDecisionSitting} sitting).`,
       ),
   })
   .strict()
@@ -80,14 +80,14 @@ const documentSchema = z
   .strict()
   .describe('Linked document; no inferred title or legal identifier.');
 const sectionSchema = z
-  .enum(['overview', 'events', 'participants', 'documents'])
+  .enum(['overview', 'events', 'participants', 'documents', 'agenda_items'])
   .describe('Selected section.');
 
 /** Read procedure identity and one complete evidence section at a time. */
 export const getProcedureTool = tool('euparl_get_procedure', {
   title: 'Read a parliamentary procedure',
   description:
-    'Read a procedure: title, stage, events, participants or linked documents. Default section overview returns scalar fields and section counts; events, participants and documents page one collection. Continue with page.next_offset and snapshot; after snapshot_changed, restart at offset 0 without it. Participation groups stay historical. Missing detail returns found false; euparl_list_procedures discovers references. euparl_search_documents mode get reads linked documents; files are linked, not parsed.',
+    'Read a procedure: title, stage, events, participants, linked documents and scheduled plenary agenda points. Default section overview returns scalar fields and section counts; events, participants, documents and agenda_items page one collection. Continue with page.next_offset and snapshot; after snapshot_changed, restart at offset 0 without it. Participation groups stay historical. Missing detail returns found false; euparl_list_procedures discovers references. euparl_search_documents mode get reads linked documents; files are linked, not parsed.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
@@ -147,6 +147,24 @@ export const getProcedureTool = tool('euparl_get_procedure', {
         .array(documentSchema)
         .optional()
         .describe('Documents section page, deduplicated, sorted by document_id.'),
+      agenda_items: z
+        .array(
+          z
+            .object({
+              agenda_item_id: z.string().describe('Scheduled agenda item ID.'),
+              date: z.string().optional().describe('Sitting date for euparl_get_plenary_votes.'),
+              activity_type: z.string().optional().describe('Published activity type.'),
+              agenda_point: z.string().optional().describe('Agenda point, e.g. V-34.'),
+              stage: z.string().optional().describe('Procedure phase.'),
+              document_ids: z
+                .array(z.string().describe('Agenda document ID.'))
+                .describe('Linked agenda documents.'),
+            })
+            .strict()
+            .describe('Procedure agenda item.'),
+        )
+        .optional()
+        .describe('Scheduled agenda items by date, undated last, then ID.'),
       page: pageSchema
         .optional()
         .describe('Collection page position; absent on overview or missing detail.'),
