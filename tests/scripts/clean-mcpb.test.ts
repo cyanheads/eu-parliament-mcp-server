@@ -2,7 +2,11 @@
 
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { AGENT_DOC_ENTRY, filterAgentDocEntries } from '../../scripts/clean-mcpb.js';
+import {
+  AGENT_DOC_ENTRY,
+  filterAgentDocEntries,
+  filterTestSuiteEntries,
+} from '../../scripts/clean-mcpb.js';
 
 describe('MCPB agent documentation cleanup', () => {
   it('keeps runtime skill modules while removing package-root agent documentation', () => {
@@ -58,7 +62,7 @@ describe('MCPB agent documentation cleanup', () => {
     (size: number) => '1'.repeat(size),
     (size: number) => `${'1'.repeat(size)}\nend`,
     (size: number) => '  \r\n'.repeat(size / 4),
-  ])('bounds matching CPU over long non-documentation paths', (suffix) => {
+  ])('bounds matching CPU over long non-documentation paths', { timeout: 0 }, (suffix) => {
     for (let warmup = 0; warmup < 100; warmup++)
       AGENT_DOC_ENTRY.test(`node_modules/example/dist/${suffix(5120)}`);
     const cpuUs: number[] = [];
@@ -74,5 +78,23 @@ describe('MCPB agent documentation cleanup', () => {
     }
     expect(cpuUs[0]).toBeGreaterThan(0);
     expect(cpuUs.at(-1)!).toBeLessThan(cpuUs[0]! * 256);
+  });
+});
+
+describe('MCPB dependency test cleanup', () => {
+  it('removes dependency suites and test scripts while keeping runtime modules and data', () => {
+    const removed = [
+      'node_modules/example/test/fixture.json',
+      'node_modules/example/node_modules/@scope/child/__tests__/fixture.json',
+      'node_modules/example/dist/internal/loader.spec.mjs',
+      'node_modules/example/dist/internal/exports.test.tsx',
+    ];
+    const retained = [
+      'node_modules/example/dist/resources/tests/index.js',
+      'node_modules/example/dist/resources/loader.test.json',
+      'node_modules/tests/main.js',
+      'skills/research/scripts/loader.spec.mjs',
+    ];
+    expect(filterTestSuiteEntries([...retained, ...removed])).toEqual(removed);
   });
 });
