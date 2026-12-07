@@ -9,10 +9,12 @@ import {
   declarationRowSchema,
   documentSchema,
   mepSchema,
+  procedureAgendaSchema,
   procedureSchema,
   questionSchema,
   sittingSchema,
   speechSchema,
+  voteItemSchema,
 } from '../../../src/services/eu-parliament/eu-parliament-schemas.js';
 import {
   awareDeclarationFamilyRecord,
@@ -242,8 +244,23 @@ describe('Parliament noun schemas', () => {
         organization: 'org/ep-10',
         role: 'def/ep-roles/MEMBER_PARLIAMENT',
         memberDuring: { startDate: '2024-07-16' },
+        represents: ['http://publications.europa.eu/resource/authority/country/FRA'],
       },
     ]);
+  });
+
+  const france = 'http://publications.europa.eu/resource/authority/country/FRA';
+  it.each([
+    ['the one-element array Parliament publishes', [france]],
+    ['a compacted string', france],
+    ['an embedded { id }', { id: france }],
+  ])('retains a membership represents published as %s', (_shape, represents) => {
+    const [membership] =
+      mepSchema.parse({
+        ...mepRecord,
+        hasMembership: [{ ...mepRecord.hasMembership[0], represents }],
+      }).hasMembership ?? [];
+    expect(membership?.represents).toEqual(represents);
   });
 
   it('retains every nested expression and manifestation', () => {
@@ -484,5 +501,58 @@ describe('Parliament noun schemas', () => {
     expect(questionSchema.parse({ id: 'eli/dl/doc/K-8-2017-000001' })).toEqual({
       id: 'eli/dl/doc/K-8-2017-000001',
     });
+  });
+});
+
+describe('published activity types', () => {
+  /**
+   * `had_activity_type` of MTG-PL-2023-06-01-PVCRE-ITM-6-4 as /procedures/2022-0051 embeds it; the
+   * sitting's minutes route lists the same two types in the other order.
+   */
+  const several = ['def/ep-activities/PLENARY_VOTE', 'def/ep-activities/PLENARY_ACTIVITY'];
+  const id = 'eli/dl/event/MTG-PL-2023-06-01-PVCRE-ITM-6-4';
+  /** Every schema that reads `had_activity_type`, returning the value it parsed. */
+  const readers: [string, (type: unknown) => unknown][] = [
+    [
+      'procedure event',
+      (type) =>
+        procedureSchema.parse({
+          id: 'eli/dl/proc/2022-0051',
+          consists_of: [{ id, had_activity_type: type }],
+        }).consists_of?.[0]?.had_activity_type,
+    ],
+    [
+      'procedure agenda record',
+      (type) =>
+        procedureAgendaSchema.parse([{ id, had_activity_type: type }])?.[0]?.had_activity_type,
+    ],
+    ['speech', (type) => speechSchema.parse({ id, had_activity_type: type }).had_activity_type],
+    ['sitting', (type) => sittingSchema.parse({ id, had_activity_type: type }).had_activity_type],
+    ['decision', (type) => decisionSchema.parse({ id, had_activity_type: type }).had_activity_type],
+    [
+      'vote item',
+      (type) => voteItemSchema.parse({ id, had_activity_type: type }).had_activity_type,
+    ],
+    [
+      'agenda record',
+      (type) => agendaRecordSchema.parse({ id, had_activity_type: type }).had_activity_type,
+    ],
+  ];
+
+  it.each(readers)('reads one activity type on a %s as published', (_name, read) => {
+    expect(read('def/ep-activities/PLENARY_VOTE')).toBe('def/ep-activities/PLENARY_VOTE');
+    expect(read(undefined)).toBeUndefined();
+  });
+
+  it.each(readers)(
+    'reads several activity types on a %s verbatim, in published order',
+    (_name, read) => {
+      expect(read(several)).toEqual(several);
+      expect(read(several.toReversed())).toEqual(several.toReversed());
+    },
+  );
+
+  it.each(readers)('rejects an empty activity-type array on a %s', (_name, read) => {
+    expect(() => read([])).toThrow();
   });
 });

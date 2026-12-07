@@ -209,7 +209,7 @@ describe('euparl_search_speeches contract', () => {
     [{ term: 9, sitting_date: '2025-12-16', limit: 1 }, 'term 9', 9, dated],
     [{ term: 9, sitting_date: '2020-01-15' }, 'term 9', 9, dated],
     [{ term: 10, sitting_date: '2024-03-12' }, 'term 10', 10, dated],
-    [{ text: 'fisheries' }, 'term 10 (the default)', 10, 'pass term to search the other term'],
+    [{ person_id: '124867' }, 'term 10 (the default)', 10, 'pass term to search the other term'],
   ] as const)(
     'names the searched term, both term calendars and the coverage row when %j matches nothing',
     async (input, named, term, lever) => {
@@ -1225,4 +1225,149 @@ describe('euparl_search_speeches acquisition bound', () => {
     expect(contractText(rejected)).toContain('Too big: expected number to be <=10000');
     expect(sent()).toEqual([]);
   });
+});
+
+describe('euparl_search_speeches activity types', () => {
+  const chair = 'def/ep-activities/MEETING_NAME_CHAIR';
+  const activity = 'def/ep-activities/PLENARY_ACTIVITY';
+  const debateSpeech = 'def/ep-activities/PLENARY_DEBATE_SPEECH';
+  /** A speech activity publishing several activity types, as 2023 minutes items do. */
+  const typed = (record: ReturnType<typeof spoken>, types: string[]) => ({
+    ...record,
+    had_activity_type: types,
+  });
+
+  it.each([
+    [[activity, chair], 0],
+    [[chair, activity], 0],
+    [[activity, debateSpeech], 1],
+  ] as const)(
+    'counts an untitled row typed %j in the include_text missing-title notice %i times',
+    async (types, missing) => {
+      installToolHttp(() =>
+        envelopeResponse([
+          typed(spoken('MTG-PL-2023-06-01-PVCRE-CHA-1', { fragments: { en: chairText } }), [
+            ...types,
+          ]),
+          spoken('MTG-PL-2023-06-01-OTH-2017000000001', {
+            label: { en: 'Opening of the sitting' },
+            fragments: { en: irishText },
+          }),
+        ]),
+      );
+      const data = expectSuccessTwin(
+        await runToolContract(searchSpeechesTool, {
+          term: 9,
+          sitting_date: '2023-06-01',
+          include_text: true,
+        }),
+      );
+      const [untitled] = data.items as Record<string, unknown>[];
+      expect(untitled).toMatchObject({ activity_type_values: [...types].toSorted() });
+      expect(untitled).not.toHaveProperty('activity_type');
+      expect(untitled).not.toHaveProperty('title');
+      if (missing)
+        expect(data.notice).toBe(
+          "include_text returns title and text only in the requested language en, without fallback. Missing in en: title on 1 of 2 speeches. Retry with a language in the speech's original_languages.",
+        );
+      else expect(data).not.toHaveProperty('notice');
+    },
+  );
+
+  it('reads one speech publishing several activity types into activity_type_values on both surfaces', async () => {
+    installToolHttp(() =>
+      envelopeResponse([
+        typed(
+          spoken('MTG-PL-2023-06-01-OTH-2017000000002', { label: { en: 'Explanations of votes' } }),
+          ['def/ep-activities/VOTE_EXPLANATION_ORAL', activity],
+        ),
+      ]),
+    );
+    const wire = await runToolContract(searchSpeechesTool, {
+      mode: 'get',
+      speech_id: 'MTG-PL-2023-06-01-OTH-2017000000002',
+    });
+    const data = expectSuccessTwin(wire);
+    expect(data.speech).toMatchObject({
+      title: { value: 'Explanations of votes', language: 'en' },
+      activity_type_values: [activity, 'def/ep-activities/VOTE_EXPLANATION_ORAL'],
+    });
+    expect(data.speech).not.toHaveProperty('activity_type');
+    expect(contractText(wire)).toContain(
+      'result.speech.activity_type_values[1]: ` "def/ep-activities/VOTE_EXPLANATION_ORAL" `',
+    );
+  });
+});
+
+describe('euparl_search_speeches keyword language and relevance notices', () => {
+  const keywordOrder =
+    'Keyword searches retain upstream relevance order; pages can repeat or omit records as ordering changes.';
+  const calendar = 'Term 9 ran 2019-07-02 to 2024-07-15 and term 10 began 2024-07-16;';
+  const coverage =
+    'Speech records do not cover every date of a term; euparl_list_reference topic coverage gives the dates they cover. Otherwise broaden sitting_date or remove person_id; call euparl_list_reference with topic activity_types.';
+  const matchedIn = (language: string) =>
+    `Keywords were matched in language ${language}; set language to the language of the query words.`;
+  const otherTerm = 'pass term to search the other term.';
+  const datedTerm = 'pass the term containing sitting_date.';
+
+  it.each([
+    [
+      { text: 'accord commercial Mercosur' },
+      'en',
+      `No speech records matched in term 10 (the default). ${matchedIn('en')} ${calendar} ${otherTerm} ${coverage}`,
+    ],
+    [
+      { title: 'accord commercial', language: ' FR ' },
+      'fr',
+      `No speech records matched in term 10 (the default). ${matchedIn('fr')} ${calendar} ${otherTerm} ${coverage}`,
+    ],
+    [
+      { text: 'Mercosur', term: 9, sitting_date: '2024-03-12' },
+      'en',
+      `No speech records matched in term 9. ${matchedIn('en')} ${calendar} ${datedTerm} ${coverage}`,
+    ],
+  ] as const)(
+    'names the search language on a zero-hit keyword search %j, without the relevance caveat',
+    async (input, language, notice) => {
+      const fetcher = installToolHttp(() => new Response(null, { status: 204 }));
+      const result = await runToolContract(searchSpeechesTool, input);
+      const data = expectSuccessTwin(result);
+      expect(data).toMatchObject({ items: [], page: { offset: 0, returned: 0, has_more: false } });
+      expect(data.notice).toBe(notice);
+      expect(contractText(result)).toContain(notice);
+      expect(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('search-language')).toBe(
+        language,
+      );
+    },
+  );
+
+  it('keeps only the paging notice on a zero-hit keyword page past offset 0', async () => {
+    installToolHttp(() => new Response(null, { status: 204 }));
+    const result = await runToolContract(searchSpeechesTool, { text: 'Mercosur', offset: 40 });
+    const notice =
+      'The page at offset 40 returned no speeches. Restart at offset 0 or return to the previous page.';
+    expect(expectSuccessTwin(result).notice).toBe(notice);
+    expect(contractText(result)).toContain(notice);
+  });
+
+  it('keeps the term notice without a language sentence when no keyword is set', async () => {
+    installToolHttp(() => new Response(null, { status: 204 }));
+    const result = await runToolContract(searchSpeechesTool, { sitting_date: '2024-08-15' });
+    const notice = `No speech records matched in term 10 (the default). ${calendar} ${datedTerm} ${coverage}`;
+    expect(expectSuccessTwin(result).notice).toBe(notice);
+    expect(contractText(result)).toContain(notice);
+  });
+
+  it.each([0, 40])(
+    'keeps the relevance caveat on a keyword page with items at offset %i',
+    async (offset) => {
+      installToolHttp(() => envelopeResponse([speech]));
+      const result = await runToolContract(searchSpeechesTool, { text: 'Mercosur', offset });
+      const data = expectSuccessTwin(result);
+      expect(data).toMatchObject({ page: { offset, returned: 1 } });
+      expect(data.notice).toContain(keywordOrder);
+      expect(data.notice).not.toContain('Keywords were matched');
+      expect(contractText(result)).toContain(keywordOrder);
+    },
+  );
 });

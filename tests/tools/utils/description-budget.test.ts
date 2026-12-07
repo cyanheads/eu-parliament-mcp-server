@@ -20,7 +20,7 @@ import { searchSpeechesTool } from '../../../src/mcp-server/tools/definitions/se
  * UTF-8 byte ceiling for description text across the nine tools in default clamp mode, rounded
  * up to the next 500 B. Raise it deliberately when a change needs more text.
  */
-const descriptionCeilingBytes = 54_000;
+const descriptionCeilingBytes = 55_500;
 
 const definitions = [
   listReferenceTool,

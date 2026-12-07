@@ -113,6 +113,12 @@ export const getMepTool = tool('euparl_get_mep', {
                 .describe(
                   'Published interval end date; absence does not establish current membership.',
                 ),
+              represents: z
+                .array(z.string().describe('Country authority URI.'))
+                .optional()
+                .describe(
+                  'Country the mandate represents, published on MEMBER_PARLIAMENT rows only; distinct from citizenship.',
+                ),
             })
             .strict()
             .describe('One historical membership.'),

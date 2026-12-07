@@ -3084,7 +3084,7 @@ describe('Parliament domain workflows', () => {
             mep_ids: ['124867', '1849', '197665'],
           },
           notice:
-            "1 requested mep_id matched no row of the selected roster after the other filters; unmatched_mep_ids lists it. A term roster holds only that term's members and a mandate_date roster only members seated that day; euparl_get_mep reads any member by ID.",
+            "1 requested mep_id matched no row of the selected roster after the other filters; unmatched_mep_ids lists it. A mandate_date roster leaves out a member on the first day of their mandate and members whose record publishes no MEMBER_PARLIAMENT membership for the date, as well as members not seated then; euparl_get_mep with section memberships and active_on 2016-03-09 reads a member's memberships on that date.",
         });
         expect(fetcher).toHaveBeenCalledTimes(1);
         expect([...urlOf(fetcher).searchParams.keys()]).toEqual(['mandate-date', 'format']);

@@ -67,7 +67,14 @@ describe('shared limit input', () => {
   it.each([searchDocumentsTool, searchSpeechesTool])(
     '$name keeps keyword relevance and discloses its paging uncertainty on both surfaces',
     async (definition) => {
-      const fetcher = installToolHttp(() => envelopeResponse([]));
+      // Only a page with rows has an order to disclose.
+      const fetcher = installToolHttp((url) =>
+        envelopeResponse([
+          url.pathname.endsWith('/speeches')
+            ? { id: 'eli/dl/event/SPEECH-1' }
+            : { id: 'eli/dl/doc/TA-10-2025-0001', title_dcterms: { en: 'Climate' } },
+        ]),
+      );
       const result = await runToolContract(definition, { text: 'climate', offset: 7, limit: 37 });
       const data = expectSuccessTwin(result);
       expect(data.notice).toContain(

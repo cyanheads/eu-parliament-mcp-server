@@ -8,6 +8,7 @@ import {
   documentInputIds,
   documentLinks,
   fragmentText,
+  hasActivityType,
   localized,
   localizedTitle,
   localPage,
@@ -24,6 +25,7 @@ import {
   normalizeVoteItem,
   originalLanguages,
   pageWindow,
+  procedureAgendaItems,
   procedureIds,
   titleInLanguage,
   upstreamPage,
@@ -35,6 +37,7 @@ import {
   declarationFamilySchema,
   declarationRowSchema,
   documentSchema,
+  procedureAgendaSchema,
   procedureSchema,
   questionSchema,
   speechSchema,
@@ -1908,5 +1911,92 @@ describe('original languages', () => {
       original_languages: [],
       source_url: 'https://data.europarl.europa.eu/eli/dl/event/S-1',
     });
+  });
+});
+
+describe('published activity types', () => {
+  const vote = 'def/ep-activities/PLENARY_VOTE';
+  const activity = 'def/ep-activities/PLENARY_ACTIVITY';
+  const explanations = 'def/ep-activities/PLENARY_VOTE_EXPLANATIONS';
+  const id = 'eli/dl/event/MTG-PL-2023-06-01-PVCRE-ITM-6-4';
+  /**
+   * What each output reader of `had_activity_type` returns for one record publishing `type`:
+   * procedure event, procedure agenda item, speech and sitting agenda item.
+   */
+  const read = (type: unknown) => [
+    normalizeProcedure(
+      procedureSchema.parse({
+        id: 'eli/dl/proc/2022-0051',
+        consists_of: [{ id, had_activity_type: type }],
+      }),
+      'en',
+      [],
+    ).events[0],
+    procedureAgendaItems(
+      procedureAgendaSchema.parse([{ id, had_activity_type: type }]) ?? [],
+      [],
+    )[0],
+    normalizeSpeech(speechSchema.parse({ id, had_activity_type: type }), 'en', []),
+    normalizeAgendaItem(
+      agendaRecordSchema.parse({ id, had_activity_type: type }),
+      undefined,
+      'en',
+      [],
+    ),
+  ];
+
+  it('keeps one published activity type as activity_type on every reader', () => {
+    for (const row of read(vote)) {
+      expect(row).toHaveProperty('activity_type', vote);
+      expect(row).not.toHaveProperty('activity_type_values');
+    }
+  });
+
+  it('keeps the value of a one-element activity-type array as activity_type on every reader', () => {
+    for (const row of read([vote])) {
+      expect(row).toHaveProperty('activity_type', vote);
+      expect(row).not.toHaveProperty('activity_type_values');
+    }
+  });
+
+  it.each([
+    [
+      [vote, activity],
+      [activity, vote],
+    ],
+    [
+      [activity, vote],
+      [activity, vote],
+    ],
+    [
+      [explanations, vote, activity],
+      [activity, vote, explanations],
+    ],
+    // Code-unit order, not locale order: an uppercase bare code sorts before a lowercase URI.
+    [
+      [activity, 'PLENARY_VOTE'],
+      ['PLENARY_VOTE', activity],
+    ],
+  ])(
+    'carries %j as activity_type_values %j, without activity_type, on every reader',
+    (published, sorted) => {
+      for (const row of read(published)) {
+        expect(row).toHaveProperty('activity_type_values', sorted);
+        expect(row).not.toHaveProperty('activity_type');
+      }
+    },
+  );
+
+  it.each([
+    ['def/ep-activities/MEETING_PART', 'MEETING_PART', true],
+    ['MEETING_PART', 'MEETING_PART', true],
+    [[activity, 'def/ep-activities/MEETING_PART'], 'MEETING_PART', true],
+    [['def/ep-activities/MEETING_PART', activity], 'MEETING_PART', true],
+    [[activity, vote], 'PLENARY_VOTE_RESULTS', false],
+    ['def/ep-activities/PLENARY_VOTE_RESULTS', 'PLENARY_VOTE', false],
+    ['def/ep-activities/MEETING_PART_X', 'MEETING_PART', false],
+    [undefined, 'MEETING_PART', false],
+  ] as const)('reads %j as publishing %s: %s', (published, code, expected) => {
+    expect(hasActivityType(published, code)).toBe(expected);
   });
 });

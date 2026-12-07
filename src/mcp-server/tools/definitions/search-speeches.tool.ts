@@ -5,6 +5,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
+  activityTypeValuesSchema,
   applyEnrichment,
   enrichmentFields,
   enrichmentTrailer,
@@ -30,6 +31,7 @@ const speechSchema = z
         'Published activity label, not a transcript; chair rows (MEETING_NAME_CHAIR) publish none in any language. With include_text, only in the requested language, absent when unpublished there.',
       ),
     activity_type: z.string().optional().describe('Published activity-type code or URI.'),
+    activity_type_values: activityTypeValuesSchema,
     participants: z
       .array(
         z

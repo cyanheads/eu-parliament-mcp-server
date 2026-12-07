@@ -26,6 +26,8 @@ import {
 
 const documentIdHint =
   'Call euparl_search_documents in search mode for canonical document_id values, then retry; pass a question citation such as E-000003/2025 to euparl_list_questions as question_id.';
+const keywordOrder =
+  'Keyword searches retain upstream relevance order; pages can repeat or omit records as ordering changes.';
 /** Top-level keys in the order their `<prefix><key>` lines first appear in content[]. */
 const renderedKeys = (result: Awaited<ReturnType<typeof runToolContract>>, prefix: string) => [
   ...new Set(
@@ -698,7 +700,7 @@ describe('euparl_search_documents contract', () => {
   it.each([
     [
       { source: 'adopted_texts', offset: 0 },
-      'No documents matched. Remove a named filter, or call euparl_list_reference with topic document_types; keyword search is available only for adopted_texts.',
+      'No documents matched. Remove a named filter, or call euparl_list_reference with topic document_types.',
     ],
     [
       { source: 'plenary', offset: 0 },
@@ -1515,7 +1517,7 @@ describe('euparl_search_documents contract', () => {
       );
       expect(empty).toMatchObject({ items: [], page: { returned: 0, has_more: false } });
       expect(empty.notice).toBe(
-        'No MEP declarations matched. Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.',
+        'No MEP declarations matched. Keywords were matched in language en; set language to the language of the query words. Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.',
       );
     });
 
@@ -2005,8 +2007,6 @@ describe('euparl_search_documents contract', () => {
         );
       });
     }
-    const keyword =
-      'Keyword searches retain upstream relevance order; pages can repeat or omit records as ordering changes.';
     const shapes = [
       [
         'adopted texts sorted',
@@ -2018,7 +2018,7 @@ describe('euparl_search_documents contract', () => {
         'adopted texts with a keyword',
         { text: 'budget' },
         100,
-        `Requested limit normalized to the effective maximum of 100 keyword adopted texts. ${keyword}`,
+        `Requested limit normalized to the effective maximum of 100 keyword adopted texts. ${keywordOrder}`,
       ],
       [
         'source committee',
@@ -2092,5 +2092,244 @@ describe('euparl_search_documents contract', () => {
         expect(fetcher).toHaveBeenCalledTimes(1);
       },
     );
+  });
+
+  describe('adopted_texts related_process_id index notice', () => {
+    const indexNotice =
+      "Parliament's related-process-id index can leave out adopted texts a procedure links, and can return none for a procedure that has some; euparl_get_procedure with section documents lists every TA- document the procedure links.";
+    const adoptedEmpty =
+      'No documents matched. Remove a named filter, or call euparl_list_reference with topic document_types.';
+    const adoptedPool = ['TA-9-2023-0236', 'TA-9-2023-0240', 'TA-9-2023-0244'].map((id) => ({
+      id: `eli/dl/doc/${id}`,
+      identifier: id,
+      title_dcterms: { en: `Title ${id}` },
+      inverse_created_a_realization_of: ['eli/dl/proc/2021-0106'],
+    }));
+    /** Parliament's paging of `rows` by offset and limit; an empty page is a 204 without a total. */
+    const installPool = (rows: unknown[]) =>
+      installToolHttp((url) => {
+        const offset = Number(url.searchParams.get('offset'));
+        const page = rows.slice(offset, offset + Number(url.searchParams.get('limit')));
+        return page.length
+          ? new Response(JSON.stringify({ data: page, meta: { total: rows.length } }))
+          : new Response(null, { status: 204 });
+      });
+
+    it('discloses the index gap beside the rows it returns, on both surfaces', async () => {
+      const fetcher = installPool(adoptedPool);
+      const result = await runToolContract(searchDocumentsTool, {
+        source: 'adopted_texts',
+        related_process_id: '2021/0106(COD)',
+      });
+      const data = expectSuccessTwin(result);
+      expect(data).toMatchObject({
+        totalCount: 3,
+        appliedFilters: { source: 'adopted_texts', related_process_id: '2021-0106' },
+        page: { offset: 0, returned: 3, has_more: false },
+      });
+      expect(data.items).toMatchObject([
+        { document_id: 'TA-9-2023-0236', procedure_ids: ['2021-0106'] },
+        { document_id: 'TA-9-2023-0240' },
+        { document_id: 'TA-9-2023-0244' },
+      ]);
+      expect(data.notice).toBe(indexNotice);
+      expect(contractText(result)).toContain(indexNotice);
+      expect(
+        new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('related-process-id'),
+      ).toBe('2021-0106');
+    });
+
+    it.each([
+      [
+        'past offset 0',
+        { offset: 1, limit: 1 },
+        { offset: 1, returned: 1, next_offset: 2 },
+        `${indexNotice} Continue with offset 2.`,
+      ],
+      ['with year and term', { year: 2023, term: 9 }, { returned: 3 }, indexNotice],
+      [
+        'with a keyword, after the relevance caveat',
+        { text: 'artificial intelligence' },
+        { returned: 3 },
+        `${keywordOrder} ${indexNotice}`,
+      ],
+    ] as const)('keeps the notice %s', async (_, scope, page, notice) => {
+      installPool(adoptedPool);
+      const result = await runToolContract(searchDocumentsTool, {
+        related_process_id: '2021-0106',
+        ...scope,
+      });
+      const data = expectSuccessTwin(result);
+      expect(data).toMatchObject({ page, notice });
+      expect(contractText(result)).toContain(notice);
+    });
+
+    it.each([
+      [0, `${adoptedEmpty} ${indexNotice}`],
+      [
+        100,
+        `The page at offset 100 returned no documents. Restart at offset 0 or return to the previous page. ${indexNotice}`,
+      ],
+    ] as const)('follows the empty-page notice at offset %i', async (offset, notice) => {
+      installPool([]);
+      const result = await runToolContract(searchDocumentsTool, {
+        source: 'adopted_texts',
+        related_process_id: '2020-0279',
+        offset,
+      });
+      const data = expectSuccessTwin(result);
+      expect(data).toMatchObject({
+        items: [],
+        page: { offset, returned: 0, has_more: false },
+        notice,
+      });
+      expect(contractText(result)).toContain(notice);
+    });
+
+    it('follows a zero-hit keyword notice, language sentence included', async () => {
+      installPool([]);
+      const result = await runToolContract(searchDocumentsTool, {
+        text: 'intelligence artificielle',
+        related_process_id: '2020-0279',
+      });
+      const notice = `No documents matched. Keywords were matched in language en; set language to the language of the query words. Remove a named filter, or call euparl_list_reference with topic document_types. ${indexNotice}`;
+      expect(expectSuccessTwin(result).notice).toBe(notice);
+      expect(contractText(result)).toContain(notice);
+    });
+
+    it('leaves declaration procedure searches and procedure-free adopted texts without it', async () => {
+      installPool([declarationRow]);
+      const declarations = expectSuccessTwin(
+        await runToolContract(searchDocumentsTool, {
+          source: 'mep_declarations',
+          related_process_id: '2021/0106(COD)',
+        }),
+      );
+      expect(declarations).toMatchObject({ items: [{ procedure_ids: ['2021-0106'] }] });
+      expect(declarations).not.toHaveProperty('notice');
+      installPool([]);
+      const none = await runToolContract(searchDocumentsTool, {
+        source: 'mep_declarations',
+        related_process_id: '2020-0279',
+      });
+      expect(expectSuccessTwin(none).notice).toBe(
+        'No MEP declarations matched. Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.',
+      );
+      expect(contractText(none)).not.toContain('related-process-id index');
+      installPool(adoptedPool);
+      const unscoped = expectSuccessTwin(
+        await runToolContract(searchDocumentsTool, { source: 'adopted_texts', year: 2023 }),
+      );
+      expect(unscoped).toMatchObject({ page: { returned: 3 } });
+      expect(unscoped).not.toHaveProperty('notice');
+    });
+  });
+
+  describe('keyword language and relevance notices', () => {
+    const matchedIn = (language: string) =>
+      `Keywords were matched in language ${language}; set language to the language of the query words.`;
+    const adoptedAdvice =
+      'Remove a named filter, or call euparl_list_reference with topic document_types.';
+    const declarationAdvice =
+      'Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.';
+    const keywordRow = (title?: string) => ({
+      id: 'eli/dl/doc/TA-10-2025-0001',
+      identifier: 'TA-10-2025-0001',
+      ...(title !== undefined && { title_dcterms: { en: title } }),
+    });
+
+    it.each([
+      [
+        { text: 'intelligence artificielle' },
+        'en',
+        `No documents matched. ${matchedIn('en')} ${adoptedAdvice}`,
+      ],
+      [
+        { source: 'adopted_texts', title: 'intelligence artificielle', language: 'FR' },
+        'fr',
+        `No documents matched. ${matchedIn('fr')} ${adoptedAdvice}`,
+      ],
+      [
+        { source: 'mep_declarations', title: 'emploi', year: 2025 },
+        'en',
+        `No MEP declarations matched. ${matchedIn('en')} ${declarationAdvice}`,
+      ],
+      [
+        { source: 'mep_declarations', title: 'emploi', year: 2025, language: 'fr' },
+        'fr',
+        `No MEP declarations matched. ${matchedIn('fr')} ${declarationAdvice}`,
+      ],
+    ] as const)(
+      'names the search language on a zero-hit keyword search %j, without the relevance caveat',
+      async (input, language, notice) => {
+        const fetcher = installToolHttp(() => new Response(null, { status: 204 }));
+        const result = await runToolContract(searchDocumentsTool, input);
+        const data = expectSuccessTwin(result);
+        expect(data).toMatchObject({
+          items: [],
+          page: { offset: 0, returned: 0, has_more: false },
+        });
+        expect(data.notice).toBe(notice);
+        expect(contractText(result)).toContain(notice);
+        expect(
+          new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('search-language'),
+        ).toBe(language);
+      },
+    );
+
+    it.each([
+      [{ text: 'intelligence artificielle' }, 'documents'],
+      [{ source: 'mep_declarations', title: 'emploi' }, 'MEP declarations'],
+    ] as const)(
+      'keeps only the paging notice on a zero-hit keyword page %j past offset 0',
+      async (input, noun) => {
+        installToolHttp(() => new Response(null, { status: 204 }));
+        const result = await runToolContract(searchDocumentsTool, { ...input, offset: 40 });
+        const notice = `The page at offset 40 returned no ${noun}. Restart at offset 0 or return to the previous page.`;
+        expect(expectSuccessTwin(result).notice).toBe(notice);
+        expect(contractText(result)).toContain(notice);
+      },
+    );
+
+    it.each([
+      [{ sitting_date: '2024-08-15' }, `No documents matched. ${adoptedAdvice}`],
+      [
+        { source: 'committee', term: 10 },
+        'No documents matched. Remove a named filter, or call euparl_list_reference with topic document_types; keyword search is available only for adopted_texts.',
+      ],
+    ] as const)(
+      'gives a keyword-free empty search %j its notice without a language sentence',
+      async (input, notice) => {
+        installToolHttp(() => new Response(null, { status: 204 }));
+        const result = await runToolContract(searchDocumentsTool, input);
+        expect(expectSuccessTwin(result).notice).toBe(notice);
+        expect(contractText(result)).toContain(notice);
+      },
+    );
+
+    it.each([0, 40])(
+      'keeps the relevance caveat ahead of row notices on an adopted-text keyword page with items at offset %i',
+      async (offset) => {
+        installToolHttp(() => envelopeResponse([keywordRow()]));
+        const result = await runToolContract(searchDocumentsTool, {
+          text: 'intelligence artificielle',
+          offset,
+        });
+        const notice = `${keywordOrder} 1 row on this page has no title in en, the only language the adopted-text list returns; mode get with a row's document_id reads its title in another published language.`;
+        const data = expectSuccessTwin(result);
+        expect(data).toMatchObject({ page: { offset, returned: 1 } });
+        expect(data.notice).toBe(notice);
+        expect(contractText(result)).toContain(notice);
+      },
+    );
+
+    it('adds no relevance caveat to a declaration title page with items', async () => {
+      installToolHttp(() => envelopeResponse([declarationRow]));
+      const data = expectSuccessTwin(
+        await runToolContract(searchDocumentsTool, { source: 'mep_declarations', title: 'IMCO' }),
+      );
+      expect(data).toMatchObject({ page: { returned: 1 } });
+      expect(data).not.toHaveProperty('notice');
+    });
   });
 });

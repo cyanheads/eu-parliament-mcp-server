@@ -7,12 +7,19 @@ import { z } from 'zod';
 /** Published language maps are source text, never translated. */
 const localizedSchema = z.record(z.string(), z.string());
 /**
- * A literal Parliament publishes as a string or, for a document's file date and size and its
- * same-language titles, as an array of several values (an RDF set whose order names no file).
+ * A literal Parliament publishes as a string or as an array of several values, an RDF set whose
+ * order carries no meaning: a document's file date and size, its same-language titles, and the
+ * activity types of some minutes items.
  */
 const multiValuedLiteralSchema = z.union([z.string(), z.tuple([z.string()], z.string())]);
 /** A document title map whose languages may each publish several titles. */
 export const multiValuedLocalizedSchema = z.record(z.string(), multiValuedLiteralSchema);
+/**
+ * `had_activity_type`: one type, or on 2022–2024 minutes items several (`PLENARY_VOTE` and
+ * `PLENARY_ACTIVITY` on a vote item), which a procedure and the sitting's minutes route list in
+ * opposite orders. Every reader accepts both forms.
+ */
+const activityTypeSchema = multiValuedLiteralSchema.optional();
 const referenceSchema = z.union([z.string(), z.object({ id: z.string() })]);
 const referencesSchema = z.union([referenceSchema, z.array(referenceSchema)]).optional();
 /**
@@ -183,7 +190,7 @@ const eventSchema = z
     id: z.string(),
     activity_id: z.string().optional(),
     ...activityDateFields,
-    had_activity_type: z.string().optional(),
+    had_activity_type: activityTypeSchema,
     occured_at_stage: z.string().optional(),
     decided_on_a_realization_of: referencesSchema,
     based_on_a_realization_of: referencesSchema,
@@ -214,7 +221,7 @@ const procedureAgendaRecordSchema = z
     id: z.string(),
     activity_id: z.string().optional(),
     ...activityDateFields,
-    had_activity_type: z.string().optional(),
+    had_activity_type: activityTypeSchema,
     occured_at_stage: z.string().optional(),
     notation_agendaPoint: z.string().optional(),
     documented_by_a_realization_of: referencesSchema,
@@ -239,7 +246,10 @@ export function procedureAgendaCount(relation: unknown): number {
   return referenceSchema.safeParse(relation).success ? 1 : 0;
 }
 export type RawProcedureAgenda = NonNullable<z.infer<typeof procedureAgendaSchema>>;
-/** Memberships deliberately omit contact details. */
+/**
+ * Memberships deliberately omit contact details. `represents` (MEMBER_PARLIAMENT rows only) names
+ * the country authority URI the mandate represents, published as a one-element array.
+ */
 const membershipSchema = z.object({
   id: z.string(),
   organization: z.string().optional(),
@@ -248,6 +258,7 @@ const membershipSchema = z.object({
   memberDuring: z
     .object({ startDate: z.string().optional(), endDate: z.string().optional() })
     .optional(),
+  represents: referencesSchema,
 });
 /**
  * Dated roster rows can publish their context as JSON null (no group on 2020-01-29 and
@@ -278,7 +289,7 @@ const activityFields = {
   activity_start_date: z.string().optional(),
   activity_end_date: z.string().optional(),
   activity_label: localizedSchema.optional(),
-  had_activity_type: z.string().optional(),
+  had_activity_type: activityTypeSchema,
 };
 /**
  * A recording document names its original languages; with `include-output=xml_fragment` it also
@@ -342,7 +353,7 @@ export const voteItemSchema = z.object({
   id: z.string(),
   activity_id: z.string().optional(),
   activity_label: localizedSchema.optional(),
-  had_activity_type: z.string().optional(),
+  had_activity_type: activityTypeSchema,
   based_on_a_realization_of: referencesSchema,
   recorded_in_a_realization_of: referencesSchema,
   consists_of: referencesSchema,
@@ -357,7 +368,7 @@ export const voteItemSchema = z.object({
 export const agendaRecordSchema = z.object({
   id: z.string(),
   activity_id: z.string().optional(),
-  had_activity_type: z.string().optional(),
+  had_activity_type: activityTypeSchema,
   activity_label: localizedSchema.optional(),
   /** The heading of grouped items, such as Rule 150 debates and Rule 170 urgent-procedure votes. */
   headingLabel: localizedSchema.optional(),

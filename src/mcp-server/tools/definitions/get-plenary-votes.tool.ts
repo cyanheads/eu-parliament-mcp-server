@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
+  activityTypeValuesSchema,
   applyEnrichment,
   enrichmentFields,
   enrichmentTrailer,
@@ -38,6 +39,7 @@ const agendaItemSchema = z
       .describe(
         'Published activity type: def/ep-activities/PLENARY_DEBATE, PLENARY_VOTE or REQUEST_VOTE_URGENCY (vote on a Rule 170 urgency request).',
       ),
+    activity_type_values: activityTypeValuesSchema,
     label: localizedTextSchema.optional().describe('Published agenda item title.'),
     heading: localizedTextSchema
       .optional()
@@ -204,7 +206,7 @@ const tallyFields = {
 /** Explore sittings and decisions without combining voter pages with rich decision pages. */
 export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
   title: 'Explore plenary sittings, decisions, and voters',
-  description: `Plenary sittings, agendas, votes and voters. Mode sittings lists a year's sittings. Mode agenda_items lists a sitting's published agenda, from the 2024-12-16 sitting on (and the weeks of 2023-07-10 and 2024-04-22): debate, vote and urgency-vote items in agenda order with type, title, heading, time slot, procedures and documents; it changes until the sitting, and a moved item changes ID. Mode vote_items lists a sitting's PLENARY_VOTE_RESULTS vote items with title, documents, procedures and decision_count (absent before 2024, whose vote items link no decisions); pass a vote_item_id to decisions. Default mode decisions pages compact decision summaries of sitting_id, filtered before paging by document_id (exact ID or hyphen-boundary descendant), vote_item_id (a vote_items row or a procedure's PLENARY_VOTE_RESULTS event) or label_contains. label_contains, in decisions or vote_items, matches a literal substring of decision labels (report citations, amendments) or vote item titles, ignoring case, repeated whitespace and dash style without altering published text or establishing a final vote; in a decision label ${labelCitation}. Mode decision returns one rich record with reference text and commentary; breakdown adds its recorded voters by political group and country from the sitting-date roster, values that go back to euparl_search_meps with that mandate_date. mep_id in decisions or decision returns recorded and intended positions; empty positions do not prove absence from the vote. Mode voters pages one position of decision_id; a missing array returns available false, a published empty one available true. resolve_names needs roster_term and joins names from that term roster only, never voting-date affiliations; some IDs stay unresolved. Continue with page.next_offset and snapshot; after snapshot_changed, restart at offset 0 without it.`,
+  description: `Plenary sittings, agendas, votes and voters. Mode sittings lists a year's sittings. Mode agenda_items lists a sitting's published agenda, from the 2024-12-16 sitting on (and the weeks of 2023-07-10 and 2024-04-22): debate, vote and urgency-vote items in agenda order with type, title, heading, time slot, procedures and documents; it changes until the sitting, and a moved item changes ID. Mode vote_items lists a sitting's PLENARY_VOTE_RESULTS vote items with title, documents, procedures and decision_count (absent before 2024, whose vote items link no decisions); pass a vote_item_id to decisions. Default mode decisions pages compact decision summaries of sitting_id, filtered before paging by document_id (exact ID or hyphen-boundary descendant), vote_item_id (a vote_items row or a procedure's PLENARY_VOTE_RESULTS event) or label_contains. label_contains, in decisions or vote_items, matches a literal substring of decision labels (report citations, amendments) or vote item titles, ignoring case, repeated whitespace and dash style without altering published text or establishing a final vote; in a decision label ${labelCitation}. Mode decision returns one rich record with reference text and commentary; breakdown adds its recorded voters by political group and country from the sitting-date roster (member records for voters it leaves out), values that go back to euparl_search_meps with that mandate_date. mep_id in decisions or decision returns recorded and intended positions; empty positions do not prove absence from the vote. Mode voters pages one position of decision_id; a missing array returns available false, a published empty one available true. resolve_names needs roster_term and joins names from that term roster only, never voting-date affiliations; some IDs stay unresolved. Continue with page.next_offset and snapshot; after snapshot_changed, restart at offset 0 without it.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
@@ -243,7 +245,7 @@ export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
         'Required outside sittings: YYYY-MM-DD, MTG-PL-YYYY-MM-DD, event prefix or public event URI.',
       ),
       decision_id: optionalString(z.string().min(1).regex(eventIdPattern)).describe(
-        'Decision and voters only (required): returned decision ID, eli/dl/event/ prefix or public event URI.',
+        'Decision and voters only (required): returned decision ID, eli/dl/event/ prefix or public event URI; its date must match sitting_id.',
       ),
       position: z
         .preprocess(
@@ -268,7 +270,7 @@ export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
         .boolean()
         .default(false)
         .describe(
-          'Decision mode only; default false. True adds breakdown: recorded favor, against and abstention voters tallied by the political group and country published for each on the sitting date (the euparl_search_meps roster for that mandate_date), one extra request. A decision that does not publish all three recorded voter arrays (a hand vote), whose arrays name no person, or an unreadable roster returns no breakdown, with a notice.',
+          'Decision mode only; default false. True adds breakdown: recorded favor, against and abstention voters tallied by the political group and country published for each on the sitting date (the euparl_search_meps roster for that mandate_date), one extra request, plus one per voter it leaves out and one per group among them. A decision that does not publish all three recorded voter arrays (a hand vote), whose arrays name no person, or an unreadable roster returns no breakdown, with a notice.',
         ),
       ...pagingInputFields('sittings', 'agenda_items', 'vote_items', 'decisions', 'voters'),
       snapshot: optionalString().describe(
@@ -369,7 +371,7 @@ export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
                     .string()
                     .optional()
                     .describe(
-                      "Group label as that day's roster publishes it, such as S&D, Verts/ALE, GUE/NGL or The Left; pass it to euparl_search_meps as political_group with mandate_date for its members. Absent on the row of voters listed without a group.",
+                      "Group label as that day's roster publishes it, such as S&D, Verts/ALE, GUE/NGL or The Left; pass it to euparl_search_meps as political_group with mandate_date for its members. Absent on the row of voters listed without a group or whose member record names no single group that day.",
                     ),
                   ...tallyFields,
                 })
@@ -387,7 +389,7 @@ export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
                     .string()
                     .optional()
                     .describe(
-                      "ISO alpha-2 country as that day's roster publishes it (GB for United Kingdom members); pass it to euparl_search_meps as country with mandate_date. Absent on the row of voters listed without a country.",
+                      "ISO alpha-2 country as that day's roster publishes it (GB for United Kingdom members); pass it to euparl_search_meps as country with mandate_date. Absent on the row of voters listed without a country or whose member record represents no single listed country that day.",
                     ),
                   ...tallyFields,
                 })
@@ -397,16 +399,21 @@ export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
             .describe(
               'One row per country, by voters descending then code; the row without country last.',
             ),
+          member_record_mep_ids: z
+            .array(z.string().describe('Recorded voter person ID.'))
+            .describe(
+              'Recorded voters missing from that roster, counted from their member records for that day, once each in first-recorded order.',
+            ),
           unmatched_mep_ids: z
             .array(z.string().describe('Recorded voter person ID.'))
             .describe(
-              'Recorded voters missing from that roster, once each in first-recorded order, in no row; euparl_get_mep reads them.',
+              'Recorded voters missing from that roster whose member or group record could not be read or the deadline cut off, once each in first-recorded order, in no row; euparl_get_mep reads them.',
             ),
         })
         .strict()
         .optional()
         .describe(
-          "With breakdown true, once the roster is read: recorded voters tallied by group and country on the mandate_date roster, never current affiliations. Per position, each table plus that position's unmatched voters equals voter_counts; intended corrections are left out.",
+          "With breakdown true, once the roster is read: recorded voters tallied by group and country on the mandate_date roster (member records for voters it leaves out), never current affiliations. Per position, each table plus that position's unmatched voters equals voter_counts; intended corrections are left out.",
         ),
     })
     .strict(),
@@ -416,7 +423,7 @@ export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'An identifier, date, year, term or language is unsupported, or vote_item_id is from another sitting date.',
+      when: 'An identifier, date, year, term or language is unsupported, or vote_item_id or decision_id is from another sitting date.',
       recovery:
         'Call euparl_list_reference with topic identifiers or the relevant code topic, then retry with a supported value.',
       thrownBy: 'service',

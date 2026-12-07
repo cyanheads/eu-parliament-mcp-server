@@ -5,6 +5,7 @@ import {
   normalizeCode,
   politicalGroupNotice,
   referenceEntries,
+  representedCountry,
 } from '../../../src/services/eu-parliament/eu-parliament-reference.js';
 
 /** Every EU_POLITICAL_GROUP code record with a published version, as of 2026-11-13 (PATRIOTS has none). */
@@ -449,5 +450,75 @@ describe('Parliament reference codes', () => {
       'when more than 100 match, pages can repeat and omit declarations',
     ])
       expect(paging).toContain(expected);
+  });
+});
+
+describe('represented-country authority codes', () => {
+  const authority = 'http://publications.europa.eu/resource/authority/country/';
+  /**
+   * Each EU Publications Office country concept's code with its ISO_3166_1_ALPHA_2 notation,
+   * read 2026-12-07 at http://publications.europa.eu/resource/authority/country/{code}.
+   */
+  const published = [
+    ['BEL', 'BE'],
+    ['BGR', 'BG'],
+    ['CZE', 'CZ'],
+    ['DNK', 'DK'],
+    ['DEU', 'DE'],
+    ['EST', 'EE'],
+    ['IRL', 'IE'],
+    ['GRC', 'GR'],
+    ['ESP', 'ES'],
+    ['FRA', 'FR'],
+    ['HRV', 'HR'],
+    ['ITA', 'IT'],
+    ['CYP', 'CY'],
+    ['LVA', 'LV'],
+    ['LTU', 'LT'],
+    ['LUX', 'LU'],
+    ['HUN', 'HU'],
+    ['MLT', 'MT'],
+    ['NLD', 'NL'],
+    ['AUT', 'AT'],
+    ['POL', 'PL'],
+    ['PRT', 'PT'],
+    ['ROU', 'RO'],
+    ['SVN', 'SI'],
+    ['SVK', 'SK'],
+    ['FIN', 'FI'],
+    ['SWE', 'SE'],
+    ['GBR', 'GB'],
+  ] as const;
+
+  it.each(published)('reads %s as the roster code %s', (code, expected) => {
+    expect(representedCountry(`${authority}${code}`)).toBe(expected);
+  });
+
+  it('covers every country filter code once', () => {
+    expect(published.map(([, code]) => code).toSorted()).toEqual(
+      countries.map(([code]) => code).toSorted(),
+    );
+  });
+
+  it.each([
+    ['a code outside the table', `${authority}CHE`],
+    ['an alpha-2 code', `${authority}FR`],
+    ['a lowercase code', `${authority}fra`],
+    ['another authority', 'http://publications.europa.eu/resource/authority/language/FRA'],
+    ['a bare code', 'FRA'],
+  ])('reads %s as no country', (_case, uri) => {
+    expect(representedCountry(uri)).toBeUndefined();
+  });
+
+  it('states both roster omissions and the member-record breakdown in coverage', () => {
+    const coverage = (code: string) =>
+      referenceEntries('coverage').find((item) => item.code === code)?.description;
+    expect(coverage('meps')).toContain(
+      'The current and mandate_date rosters leave out a member on the first day of their mandate and members whose record publishes no MEMBER_PARLIAMENT membership for the date; euparl_get_mep with section memberships and active_on reads their memberships.',
+    );
+    expect(coverage('meps')).not.toContain('selects members seated that day');
+    expect(coverage('votes')).toContain(
+      'counting the voters that roster leaves out from their member records',
+    );
   });
 });

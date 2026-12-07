@@ -50,7 +50,7 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 `src/services/eu-parliament/eu-parliament-service.ts` owns domain operations. The client validates fixed-origin JSON-LD responses before normalization. Tests inject fetch at that network boundary; production initializes the service in `src/index.ts`.
 
-Every upstream headers/body read shares the remaining 40-second operation deadline. GET retries allow three attempts; best-effort document-family enrichment uses one attempt. There is no separate per-attempt timeout.
+Every upstream headers/body read shares the remaining 40-second operation deadline. GET retries allow three attempts; best-effort document-family enrichment and the breakdown's member and group record reads use one attempt, and no member or group record read starts with under 2 seconds of the deadline left. There is no separate per-attempt timeout.
 
 ### Server identity and configuration
 

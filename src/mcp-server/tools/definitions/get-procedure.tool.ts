@@ -5,6 +5,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
+  activityTypeValuesSchema,
   applyEnrichment,
   enrichmentFields,
   enrichmentTrailer,
@@ -30,6 +31,7 @@ const eventSchema = z
       ),
     date: z.string().optional().describe('Published activity date.'),
     activity_type: z.string().optional().describe('Published activity type code or URI.'),
+    activity_type_values: activityTypeValuesSchema,
     stage: z.string().optional().describe('Published event stage.'),
     document_ids: z
       .array(z.string().describe('Document ID.'))
@@ -154,6 +156,7 @@ export const getProcedureTool = tool('euparl_get_procedure', {
               agenda_item_id: z.string().describe('Scheduled agenda item ID.'),
               date: z.string().optional().describe('Sitting date for euparl_get_plenary_votes.'),
               activity_type: z.string().optional().describe('Published activity type.'),
+              activity_type_values: activityTypeValuesSchema,
               agenda_point: z.string().optional().describe('Agenda point, e.g. V-34.'),
               stage: z.string().optional().describe('Procedure phase.'),
               document_ids: z

@@ -528,7 +528,7 @@ describe('euparl_search_meps contract', () => {
       page: { returned: 1, has_more: false },
     });
     expect(first.notice).toBe(
-      "1 requested mep_id matched no row of the selected roster after the other filters; unmatched_mep_ids lists it. A term roster holds only that term's members and a mandate_date roster only members seated that day; euparl_get_mep reads any member by ID.",
+      "1 requested mep_id matched no row of the selected roster after the other filters; unmatched_mep_ids lists it. A term roster holds only that term's members; euparl_get_mep reads any member by ID.",
     );
     expect(contractText(await runToolContract(searchMepsTool, input))).toContain(
       'result.unmatched_mep_ids[0]: ` "900000009" `',
@@ -539,6 +539,37 @@ describe('euparl_search_meps contract', () => {
     expect(past).toMatchObject({ items: [], unmatched_mep_ids: ['900000009'], totalCount: 1 });
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
+
+  it.each([
+    [
+      'a mandate_date roster',
+      { mandate_date: '2024-02-27' },
+      "A mandate_date roster leaves out a member on the first day of their mandate and members whose record publishes no MEMBER_PARLIAMENT membership for the date, as well as members not seated then; euparl_get_mep with section memberships and active_on 2024-02-27 reads a member's memberships on that date.",
+    ],
+    [
+      'the current roster',
+      {},
+      "The current roster leaves out a member on the first day of their mandate and members whose record publishes no MEMBER_PARLIAMENT membership for today, as well as members not seated today; euparl_get_mep with section memberships and active_on 2026-12-07 reads a member's memberships on that date.",
+    ],
+  ])(
+    'names both roster omissions and routes to euparl_get_mep with active_on for %s, with no per-member read',
+    async (_case, scope, omissions) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(new Date('2026-12-07T12:00:00Z'));
+      const fetcher = installToolHttp(() => envelopeResponse(rosterRecords));
+      const data = expectSuccessTwin(
+        await runToolContract(searchMepsTool, { ...scope, mep_ids: ['253008'] }),
+      );
+      expect(data).toMatchObject({ items: [], unmatched_mep_ids: ['253008'] });
+      expect(String(data.notice)).toContain(
+        `1 requested mep_id matched no row of the selected roster after the other filters; unmatched_mep_ids lists it. ${omissions}`,
+      );
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(new URL(String(fetcher.mock.calls[0]?.[0])).pathname).toBe(
+        '/api/v2/meps/show-current',
+      );
+    },
+  );
 
   it('omits unmatched_mep_ids from both surfaces without mep_ids', async () => {
     installToolHttp(() => envelopeResponse(rosterRecords));

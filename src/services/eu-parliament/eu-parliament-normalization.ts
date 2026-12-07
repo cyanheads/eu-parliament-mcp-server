@@ -187,7 +187,8 @@ export function sourceUrl(id: string): string {
 function toArray<T>(value: T | T[] | undefined): T[] {
   return value === undefined ? [] : Array.isArray(value) ? value : [value];
 }
-function references(value: Reference | Reference[] | undefined): string[] {
+/** The published identifiers of a relation, verbatim, in source order. */
+export function references(value: Reference | Reference[] | undefined): string[] {
   return toArray(value).map((item) => (typeof item === 'string' ? item : item.id));
 }
 type LinkedNoun = 'document' | 'person' | 'activity';
@@ -587,6 +588,29 @@ export function normalizeMep(raw: RawMep) {
 export function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
+/**
+ * A record's activity type as output fields: one published value stays `activity_type`; several
+ * go to `activity_type_values` instead, in code-unit order, since no one value stands for the
+ * record and Parliament orders the array differently by route.
+ */
+function activityTypeFields(published: string | [string, ...string[]] | undefined): {
+  activity_type?: string;
+  activity_type_values?: string[];
+} {
+  if (published === undefined || typeof published === 'string')
+    return field('activity_type', published);
+  return published.length === 1
+    ? field('activity_type', published[0])
+    : field('activity_type_values', published.toSorted(compareText));
+}
+/** Whether any published activity type ends in the path segment `code`, such as MEETING_PART. */
+export function hasActivityType(
+  published: string | readonly string[] | undefined,
+  code: string,
+): boolean {
+  const types: readonly string[] = typeof published === 'string' ? [published] : (published ?? []);
+  return types.some((type) => type.split('/').at(-1) === code);
+}
 type TimelineRow = { date?: string } & ({ id: string } | { agenda_item_id: string });
 /** Dated records ascending, undated after them, then by id, then by the whole record: a total order. */
 function timelineOrder(a: TimelineRow, b: TimelineRow): number {
@@ -605,7 +629,7 @@ export function procedureAgendaItems(rows: RawProcedureAgenda, notices: string[]
       return {
         agenda_item_id,
         ...field('date', item.activity_date),
-        ...field('activity_type', item.had_activity_type),
+        ...activityTypeFields(item.had_activity_type),
         ...field('agenda_point', item.notation_agendaPoint),
         ...field('stage', item.occured_at_stage),
         document_ids: linkedIds(
@@ -645,7 +669,7 @@ export function normalizeProcedure(raw: RawProcedure, language: string, notices:
       return {
         id,
         ...field('date', event.activity_date),
-        ...field('activity_type', event.had_activity_type),
+        ...activityTypeFields(event.had_activity_type),
         ...field('stage', event.occured_at_stage),
         document_ids: [
           ...new Set(
@@ -963,7 +987,7 @@ export function normalizeSpeech(
           : { value: label, language }
         : localized(raw.activity_label, language, notices),
     ),
-    ...field('activity_type', raw.had_activity_type),
+    ...activityTypeFields(raw.had_activity_type),
     participants: toArray(raw.had_participation).map((part) => ({
       person_ids: linkedIds(part.had_participant_person, 'person', part.id, notices),
       ...field('role', part.participation_role),
@@ -1052,12 +1076,31 @@ function tallyRows<K extends string>(key: K, tallies: Map<string | undefined, Ta
     .map(([value, tally]) => ({ ...field(key, value), ...tally }));
 }
 /**
- * Recorded voters tallied by the group and the country their roster row publishes. Voters the
- * roster lacks are counted in no row and listed once, in first-recorded order.
+ * The group label and alpha-2 country a voter is counted under; an absent value counts in that
+ * table's row without a value.
  */
-export function voterBreakdown(voters: RecordedVoters, roster: readonly RawMep[]) {
-  const members = new Map(
-    roster.map((row) => [canonicalId(row.identifier ?? row.id, 'person'), row]),
+export interface VoterPlacement {
+  country?: string | undefined;
+  political_group?: string | undefined;
+}
+/**
+ * Recorded voters tallied by the group and the country their roster row publishes, or for voters
+ * the roster lacks, the placement `records` holds from their member records. Voters in neither are
+ * counted in no row. Both lists hold each voter once, in first-recorded order.
+ */
+export function voterBreakdown(
+  voters: RecordedVoters,
+  roster: readonly RawMep[],
+  records: ReadonlyMap<string, VoterPlacement> = new Map(),
+) {
+  const members = new Map<string, VoterPlacement>(
+    roster.map((row) => [
+      canonicalId(row.identifier ?? row.id, 'person'),
+      {
+        political_group: row['api:political-group'],
+        country: row['api:country-of-representation'],
+      },
+    ]),
   );
   const groups = new Map<string | undefined, Tally>();
   const countries = new Map<string | undefined, Tally>();
@@ -1070,20 +1113,71 @@ export function voterBreakdown(voters: RecordedVoters, roster: readonly RawMep[]
     tally[position]++;
     tallies.set(value, tally);
   };
+  const fromRecords = new Set<string>();
   const unmatched = new Set<string>();
   for (const position of recordedPositions)
     for (const id of voters[position]) {
-      const row = members.get(id);
-      if (row === undefined) unmatched.add(id);
+      const seated = members.get(id);
+      const placement = seated ?? records.get(id);
+      if (placement === undefined) unmatched.add(id);
       else {
-        count(groups, row['api:political-group'], position);
-        count(countries, row['api:country-of-representation'], position);
+        if (seated === undefined) fromRecords.add(id);
+        count(groups, placement.political_group, position);
+        count(countries, placement.country, position);
       }
     }
   return {
     political_groups: tallyRows('political_group', groups),
     countries: tallyRows('country', countries),
+    member_record_mep_ids: [...fromRecords],
     unmatched_mep_ids: [...unmatched],
+  };
+}
+/** Whether a membership interval, both ends inclusive and an open end running on, includes `date`. */
+export function intervalIncludes(
+  start: string | undefined,
+  end: string | undefined,
+  date: string,
+): boolean {
+  return start !== undefined && start <= date && (end === undefined || date <= end);
+}
+/**
+ * What a member record publishes for `date` (YYYY-MM-DD) through the memberships whose interval
+ * includes it, both ends inclusive: the organization of its EU_POLITICAL_GROUP memberships and
+ * the `represents` URI of its MEMBER_PARLIAMENT ones, each only when exactly one distinct value
+ * applies. Nothing is taken from citizenship or another date's memberships.
+ */
+export function memberRecordAffiliation(
+  raw: RawMep,
+  date: string,
+): { group?: string; represents?: string } {
+  const code = (published: string | undefined) => published?.slice(published.lastIndexOf('/') + 1);
+  const including = (raw.hasMembership ?? []).filter(({ memberDuring }) =>
+    intervalIncludes(memberDuring?.startDate, memberDuring?.endDate, date),
+  );
+  const single = (values: (string | undefined)[]) => {
+    const distinct = new Set(values);
+    return distinct.size === 1 ? [...distinct][0] : undefined;
+  };
+  return {
+    ...field(
+      'group',
+      single(
+        including
+          .filter(
+            (membership) => code(membership.membershipClassification) === 'EU_POLITICAL_GROUP',
+          )
+          .map((membership) => membership.organization),
+      ),
+    ),
+    ...field(
+      'represents',
+      single(
+        including
+          .filter((membership) => code(membership.role) === 'MEMBER_PARLIAMENT')
+          .flatMap((membership) => references(membership.represents)),
+      ),
+    ),
   };
 }
 /** Compact whole-decision catalogue row. */
@@ -1202,7 +1296,7 @@ export function normalizeAgendaItem(
   const agenda_item_id = activityId(raw);
   return {
     agenda_item_id,
-    ...field('activity_type', raw.had_activity_type),
+    ...activityTypeFields(raw.had_activity_type),
     ...field('label', localized(raw.activity_label, language, notices)),
     ...field('heading', localized(raw.headingLabel, language, notices)),
     ...field('order', raw.activity_order),

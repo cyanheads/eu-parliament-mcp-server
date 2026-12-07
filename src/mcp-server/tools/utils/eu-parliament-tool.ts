@@ -76,6 +76,15 @@ export const localizedTitleSchema = localizedTextSchema
   .strict()
   .describe('Published title.');
 /**
+ * A record's activity types when it publishes several, the scalar `activity_type` then absent:
+ * sorted, since Parliament orders them differently by route.
+ */
+export const activityTypeValuesSchema = z
+  .array(z.string().describe('Activity type.'))
+  .min(2)
+  .optional()
+  .describe('Several activity types, sorted; activity_type is then absent.');
+/**
  * Published file link with unmodified optional metadata. Several issue dates or sizes published for
  * one language and format (one manifestation) name no file, so each of its links carries the list.
  */

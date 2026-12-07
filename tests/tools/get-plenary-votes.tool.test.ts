@@ -4,6 +4,7 @@ import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testi
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { getPlenaryVotesTool } from '../../src/mcp-server/tools/definitions/get-plenary-votes.tool.js';
+import { initEuParliamentService } from '../../src/services/eu-parliament/eu-parliament-service.js';
 import {
   contractText,
   expectErrorTwin,
@@ -29,6 +30,9 @@ const rateHint = 'Wait for the reported retry interval, then repeat the same eup
 const selected = { sitting_id: '2025-01-15', decision_id: 'MTG-PL-2025-01-15-DEC-900001' };
 const snapshotOf = (data: Record<string, unknown>) =>
   z.object({ snapshot: z.string() }).parse(data.page).snapshot;
+/** Upstream paths a network fake received, in request order. */
+const requestPaths = (fetcher: ReturnType<typeof installToolHttp>) =>
+  fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname);
 afterEach(() => vi.useRealTimers());
 
 describe('euparl_get_plenary_votes contract', () => {
@@ -601,7 +605,7 @@ describe('euparl_get_plenary_votes contract', () => {
       unresolved: 1,
     });
     expect(data.notice).toBe(
-      'Names are published identities in the selected term roster, not proof of spelling or affiliation on the vote date. Some voter identities are unresolved. roster_term must be the term containing the sitting date 2025-01-15; if it is not, retry with that term. For voters still without a name, call euparl_search_meps once with mep_ids set to their mep_ids, mandate_date 2025-01-15 and limit at least their count: it returns each name with the country and political group published that day. An ID it lists in unmatched_mep_ids was not seated that day; read it with euparl_get_mep.',
+      'Names are published identities in the selected term roster, not proof of spelling or affiliation on the vote date. Some voter identities are unresolved. roster_term must be the term containing the sitting date 2025-01-15; if it is not, retry with that term. For voters still without a name, call euparl_search_meps once with mep_ids set to their mep_ids, mandate_date 2025-01-15 and limit at least their count: it returns each name with the country and political group published that day. That roster leaves out a member on the first day of their mandate and members whose record publishes no MEMBER_PARLIAMENT membership for the date, as well as members not seated then; read an ID it lists in unmatched_mep_ids with euparl_get_mep, section memberships and active_on 2025-01-15.',
     );
     expect(fetcher).toHaveBeenCalledTimes(3);
     const rosterUrl = new URL(String(fetcher.mock.calls[1]?.[0]));
@@ -1308,9 +1312,9 @@ describe('euparl_get_plenary_votes decision breakdown', () => {
     decision_id: sitting.decision_id,
   };
   const breakdownInput = { ...sitting, mode: 'decision', breakdown: true } as const;
-  const rollCallHttp = (rosterResponse: () => Response) =>
+  const rollCallHttp = (rosterResponse: (url: URL) => Response) =>
     installToolHttp((url) =>
-      url.pathname.endsWith('/decisions') ? envelopeResponse([rollCall]) : rosterResponse(),
+      url.pathname.endsWith('/decisions') ? envelopeResponse([rollCall]) : rosterResponse(url),
     );
   const positionSums = (rows: Record<string, unknown>[]) =>
     Object.fromEntries(
@@ -1328,13 +1332,19 @@ describe('euparl_get_plenary_votes decision breakdown', () => {
   const modeHint = 'Remove breakdown, or use mode decision with sitting_id and decision_id.';
 
   it('tallies recorded voters by the group and country the dated roster publishes, on both surfaces', async () => {
-    const fetcher = rollCallHttp(() => envelopeResponse(roster));
+    // 910000011's member record is unpublished, so it stays unmatched.
+    const fetcher = rollCallHttp((url) =>
+      url.pathname.endsWith('/meps/910000011')
+        ? new Response(null, { status: 404 })
+        : envelopeResponse(roster),
+    );
     const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, breakdownInput));
     const breakdown = z
       .object({
         mandate_date: z.string(),
         political_groups: z.array(z.record(z.string(), z.unknown())),
         countries: z.array(z.record(z.string(), z.unknown())),
+        member_record_mep_ids: z.array(z.string()),
         unmatched_mep_ids: z.array(z.string()),
       })
       .strict()
@@ -1355,6 +1365,7 @@ describe('euparl_get_plenary_votes decision breakdown', () => {
         { country: 'PL', favor: 0, against: 0, abstention: 1 },
         { favor: 0, against: 1, abstention: 0 },
       ],
+      member_record_mep_ids: [],
       unmatched_mep_ids: ['910000011'],
     });
     // With 910000011's abstention, each table reproduces voter_counts 5/3/3.
@@ -1362,22 +1373,23 @@ describe('euparl_get_plenary_votes decision breakdown', () => {
       expect(positionSums(rows)).toEqual({ favor: 5, against: 3, abstention: 2 });
     expect(data.appliedFilters).toEqual({ ...decisionFilters, breakdown: true });
     expect(data.notice).toBe(
-      '1 recorded voter is not on the 2024-03-13 roster, so no political_groups or countries row counts it; unmatched_mep_ids lists it. euparl_get_mep reads any member by ID.',
+      '1 recorded voter not on the 2024-03-13 roster is counted in no political_groups or countries row: their member or group record could not be read; unmatched_mep_ids lists it. Repeat the same call to retry; euparl_get_mep reads any member by ID.',
     );
-    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher).toHaveBeenCalledTimes(3);
     const rosterUrl = new URL(String(fetcher.mock.calls[1]?.[0]));
     expect(rosterUrl.pathname).toBe('/api/v2/meps/show-current');
     expect(Object.fromEntries(rosterUrl.searchParams)).toEqual({
       'mandate-date': '2024-03-13',
       format: 'application/ld+json',
     });
+    expect(new URL(String(fetcher.mock.calls[2]?.[0])).pathname).toBe('/api/v2/meps/910000011');
     const plain = expectSuccessTwin(
       await runToolContract(getPlenaryVotesTool, { ...breakdownInput, breakdown: false }),
     );
     expect(plain.decision).toEqual(data.decision);
     expect(plain).not.toHaveProperty('breakdown');
     expect(plain.appliedFilters).toEqual(decisionFilters);
-    expect(fetcher).toHaveBeenCalledTimes(3);
+    expect(fetcher).toHaveBeenCalledTimes(4);
   });
 
   it('keys rows by the published label verbatim and keeps an empty unmatched list without a notice', async () => {
@@ -1465,6 +1477,7 @@ describe('euparl_get_plenary_votes decision breakdown', () => {
       mandate_date: '2024-03-13',
       political_groups: [{ political_group: 'S&D', favor: 0, against: 0, abstention: 1 }],
       countries: [{ country: 'FR', favor: 0, against: 0, abstention: 1 }],
+      member_record_mep_ids: [],
       unmatched_mep_ids: [],
     });
     expect(fetcher).toHaveBeenCalledTimes(2);
@@ -1610,6 +1623,701 @@ describe('euparl_get_plenary_votes decision breakdown', () => {
     expect(data.decisions).toMatchObject([{ decision_id: sitting.decision_id }]);
     expect(data.appliedFilters).not.toHaveProperty('breakdown');
     expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('euparl_get_plenary_votes breakdown from member records', () => {
+  const sitting = { sitting_id: '2025-01-21', decision_id: 'MTG-PL-2025-01-21-DEC-900003' };
+  const input = { ...sitting, mode: 'decision', breakdown: true } as const;
+  const decisionsPath = 'meetings/MTG-PL-2025-01-21/decisions';
+  const rosterPath = 'meps/show-current';
+  const country = (code: string) =>
+    `http://publications.europa.eu/resource/authority/country/${code}`;
+  /** One published membership row; MEMBER_PARLIAMENT rows carry a role and no classification. */
+  const row = (
+    id: string,
+    organization: string,
+    kind: 'mandate' | 'group' | 'institution',
+    startDate: string,
+    endDate?: string,
+    represents?: string,
+  ) => ({
+    id: `membership/${id}`,
+    type: 'Membership',
+    organization,
+    memberDuring: { startDate, ...(endDate !== undefined && { endDate }) },
+    ...(kind === 'mandate'
+      ? {
+          role: 'def/ep-roles/MEMBER_PARLIAMENT',
+          ...(represents !== undefined && { represents: [country(represents)] }),
+        }
+      : {
+          role: 'def/ep-roles/MEMBER',
+          membershipClassification: `def/ep-entities/${kind === 'group' ? 'EU_POLITICAL_GROUP' : 'EU_INSTITUTION'}`,
+        }),
+  });
+  const record = (id: string, hasMembership: unknown[]) => ({
+    id: `person/${id}`,
+    type: 'Person',
+    identifier: id,
+    label: `Member ${id}`,
+    hasMembership,
+  });
+  /** A mandate starting on the sitting date, the shape meps/253008 publishes from 2024-02-27. */
+  const startDay = record('930000001', [
+    row('930000001-f-1', 'org/7018', 'group', '2025-01-21'),
+    row('930000001-f-2', 'org/ep-10', 'institution', '2025-01-21'),
+    row('930000001-m-1', 'org/ep-10', 'mandate', '2025-01-21', undefined, 'SWE'),
+  ]);
+  /** No term-10 MEMBER_PARLIAMENT row, the shape meps/197445 publishes: a group, no country. */
+  const noMandate = record('930000002', [
+    row('930000002-m-1', 'org/ep-9', 'mandate', '2019-07-02', '2024-07-15', 'DEU'),
+    row('930000002-f-1', 'org/5704', 'group', '2019-07-02', '2024-07-15'),
+    row('930000002-f-2', 'org/ep-10', 'institution', '2024-07-16'),
+    row('930000002-f-3', 'org/7035', 'group', '2024-07-16'),
+  ]);
+  /** Another voter of org/7035, whose memberships end on the sitting date (end inclusive). */
+  const endDay = record('930000003', [
+    row('930000003-f-1', 'org/7035', 'group', '2024-07-16', '2025-01-21'),
+    row('930000003-m-1', 'org/ep-10', 'mandate', '2024-07-16', '2025-01-21', 'FRA'),
+  ]);
+  const members: Record<string, unknown> = {
+    '930000001': startDay,
+    '930000002': noMandate,
+    '930000003': endDay,
+  };
+  const body = (id: string, label: unknown) => ({
+    id: `org/${id}`,
+    type: 'Organization',
+    identifier: id,
+    label,
+    classification: 'def/ep-entities/EU_POLITICAL_GROUP',
+  });
+  const bodies: Record<string, unknown> = {
+    '7018': body('7018', 'PPE'),
+    '7035': body('7035', 'Renew'),
+  };
+  const seated = (id: string, code: string, group: string) => ({
+    id: `person/${id}`,
+    type: 'Person',
+    identifier: id,
+    label: `Member ${id}`,
+    'api:country-of-representation': code,
+    'api:political-group': group,
+  });
+  /** The sitting-date roster, which lists none of the three record voters. */
+  const roster = [
+    seated('920000001', 'SE', 'PPE'),
+    seated('920000002', 'FR', 'Renew'),
+    seated('920000003', 'DE', 'S&D'),
+  ];
+  const rollCall = {
+    ...decisionRecord,
+    id: `eli/dl/event/${sitting.decision_id}`,
+    activity_id: sitting.decision_id,
+    activity_date: '2025-01-21',
+    number_of_votes_favor: 3,
+    number_of_votes_against: 2,
+    number_of_votes_abstention: 1,
+    had_voter_favor: ['person/920000001', 'person/930000001', 'person/930000002'],
+    had_voter_against: ['person/920000002', 'person/930000003'],
+    had_voter_abstention: ['person/920000003'],
+  };
+  /** Two seated voters and 930000002 alone off the roster. */
+  const oneOff = {
+    ...rollCall,
+    had_voter_favor: ['person/920000001', 'person/930000002'],
+    had_voter_against: ['person/920000002'],
+    had_voter_abstention: [],
+  };
+  const tail = (path: string) => path.replace('/api/v2/', '');
+  /** Each route answers from the shapes above; `overrides` replaces a route by its path. */
+  const http = (
+    overrides: Record<string, () => Response> = {},
+    decision: Record<string, unknown> = rollCall,
+  ) =>
+    installToolHttp((url) => {
+      const path = tail(url.pathname);
+      const override = overrides[path];
+      if (override) return override();
+      if (path === decisionsPath) return envelopeResponse([decision]);
+      if (path === rosterPath) return envelopeResponse(roster);
+      const member = /^meps\/(\d+)$/.exec(path)?.[1];
+      if (member !== undefined && members[member] !== undefined)
+        return envelopeResponse([members[member]]);
+      const group = /^corporate-bodies\/(\d+)$/.exec(path)?.[1];
+      if (group !== undefined && bodies[group] !== undefined)
+        return envelopeResponse([bodies[group]]);
+      return new Response(null, { status: 404 });
+    });
+  const pathsOf = (fetcher: ReturnType<typeof installToolHttp>) => requestPaths(fetcher).map(tail);
+  const tally = {
+    favor: z.number().int(),
+    against: z.number().int(),
+    abstention: z.number().int(),
+  };
+  const breakdownOf = (data: Record<string, unknown>) =>
+    z
+      .object({
+        mandate_date: z.string(),
+        political_groups: z.array(
+          z.object({ political_group: z.string().optional(), ...tally }).strict(),
+        ),
+        countries: z.array(z.object({ country: z.string().optional(), ...tally }).strict()),
+        member_record_mep_ids: z.array(z.string()),
+        unmatched_mep_ids: z.array(z.string()),
+      })
+      .strict()
+      .parse(data.breakdown);
+  /** Per position, each table plus that position's unmatched voters equals voter_counts. */
+  const expectPositionsBalance = (
+    data: Record<string, unknown>,
+    decision: Record<string, unknown> = rollCall,
+  ) => {
+    const breakdown = breakdownOf(data);
+    const counts = new Map(
+      z
+        .object({
+          voter_counts: z.array(z.object({ position: z.string(), count: z.number() })),
+        })
+        .parse(data.decision)
+        .voter_counts.map(({ position, count }) => [position, count]),
+    );
+    const unmatched = new Set(breakdown.unmatched_mep_ids);
+    for (const position of ['favor', 'against', 'abstention'] as const) {
+      const ids = z
+        .array(z.string())
+        .parse(decision[`had_voter_${position}`])
+        .map((id) => id.replace('person/', ''));
+      const left = ids.filter((id) => unmatched.has(id)).length;
+      for (const rows of [breakdown.political_groups, breakdown.countries])
+        expect(rows.reduce((sum, item) => sum + item[position], 0) + left).toBe(
+          counts.get(position),
+        );
+    }
+  };
+  const allPlaced = {
+    mandate_date: '2025-01-21',
+    political_groups: [
+      { political_group: 'Renew', favor: 1, against: 2, abstention: 0 },
+      { political_group: 'PPE', favor: 2, against: 0, abstention: 0 },
+      { political_group: 'S&D', favor: 0, against: 0, abstention: 1 },
+    ],
+    countries: [
+      { country: 'FR', favor: 0, against: 2, abstention: 0 },
+      { country: 'SE', favor: 2, against: 0, abstention: 0 },
+      { country: 'DE', favor: 0, against: 0, abstention: 1 },
+      { favor: 1, against: 0, abstention: 0 },
+    ],
+    member_record_mep_ids: ['930000001', '930000002', '930000003'],
+    unmatched_mep_ids: [],
+  };
+  const recordNotice = (count: number) =>
+    `${count} recorded ${count === 1 ? 'voter' : 'voters'} not on the 2025-01-21 roster (euparl_search_meps mandate_date 2025-01-21) ${count === 1 ? 'is' : 'are'} counted from their member ${count === 1 ? 'record' : 'records'} and listed in member_record_mep_ids: under the group of the EU_POLITICAL_GROUP membership and the country of the MEMBER_PARLIAMENT membership including 2025-01-21, or in a table's row without a value where the record publishes no single one.`;
+  const unreadNotice = (count: number, reason: string) =>
+    `${count} recorded ${count === 1 ? 'voter' : 'voters'} not on the 2025-01-21 roster ${count === 1 ? 'is' : 'are'} counted in no political_groups or countries row: ${reason}; unmatched_mep_ids lists ${count === 1 ? 'it' : 'them'}. Repeat the same call to retry; euparl_get_mep reads any member by ID.`;
+  const everyoneSeated = {
+    ...rollCall,
+    had_voter_favor: ['person/920000001'],
+    had_voter_against: ['person/920000002'],
+    had_voter_abstention: ['person/920000003'],
+  };
+
+  it('characterizes a roster holding every recorded voter: two requests and nothing unmatched', async () => {
+    const fetcher = http({}, everyoneSeated);
+    const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+    expect(data.breakdown).toMatchObject({
+      mandate_date: '2025-01-21',
+      political_groups: [
+        { political_group: 'PPE', favor: 1, against: 0, abstention: 0 },
+        { political_group: 'Renew', favor: 0, against: 1, abstention: 0 },
+        { political_group: 'S&D', favor: 0, against: 0, abstention: 1 },
+      ],
+      unmatched_mep_ids: [],
+    });
+    expect(data).not.toHaveProperty('notice');
+    expect(pathsOf(fetcher)).toEqual([decisionsPath, rosterPath]);
+  });
+
+  it('lists no record voter and makes no extra request when the roster holds every voter', async () => {
+    const fetcher = http({}, everyoneSeated);
+    const result = await runToolContract(getPlenaryVotesTool, input);
+    const data = expectSuccessTwin(result);
+    expect(breakdownOf(data)).toMatchObject({ member_record_mep_ids: [], unmatched_mep_ids: [] });
+    expect(contractText(result)).toContain('result.breakdown.member_record_mep_ids: []');
+    expect(pathsOf(fetcher)).toEqual([decisionsPath, rosterPath]);
+  });
+
+  it('counts voters the roster omits from their member records, one read each and one per group, on both surfaces', async () => {
+    const fetcher = http();
+    const result = await runToolContract(getPlenaryVotesTool, input);
+    const data = expectSuccessTwin(result);
+    expect(breakdownOf(data)).toEqual(allPlaced);
+    expectPositionsBalance(data);
+    expect(data.notice).toBe(recordNotice(3));
+    expect(pathsOf(fetcher)).toEqual([
+      decisionsPath,
+      rosterPath,
+      'meps/930000001',
+      'corporate-bodies/7018',
+      'meps/930000002',
+      'corporate-bodies/7035',
+      'meps/930000003',
+    ]);
+    for (const [url] of fetcher.mock.calls.slice(2))
+      expect(Object.fromEntries(new URL(String(url)).searchParams)).toEqual({
+        format: 'application/ld+json',
+      });
+    expect(contractText(result)).toContain(
+      'result.breakdown.member_record_mep_ids[2]: ` "930000003" `',
+    );
+  });
+
+  it('words the notice for one record voter in the singular', async () => {
+    http({}, oneOff);
+    const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+    expect(breakdownOf(data)).toMatchObject({
+      member_record_mep_ids: ['930000002'],
+      unmatched_mep_ids: [],
+    });
+    expect(data.notice).toBe(recordNotice(1));
+  });
+
+  it.each([
+    ['a 404', () => new Response(null, { status: 404 })],
+    ['an empty (204) answer', () => new Response(null, { status: 204 })],
+    ['a rejected request (400)', () => new Response('bad', { status: 400 })],
+    ['a forbidden request (403)', () => new Response('forbidden', { status: 403 })],
+    ['an unprocessable request (422)', () => new Response('unprocessable', { status: 422 })],
+    [
+      'a 429 asking for a 30-second wait, read once',
+      () => new Response('slow down', { status: 429, headers: { 'retry-after': '30' } }),
+    ],
+    ['a 500, read once', () => new Response('internal trace', { status: 500 })],
+    [
+      'an HTML bot-check page answered 200',
+      () =>
+        new Response('<!doctype html><title>Just a moment...</title>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+    ],
+    [
+      'a network failure, read once',
+      () => {
+        throw new TypeError('fetch failed');
+      },
+    ],
+    [
+      'a record failing the schema',
+      () => envelopeResponse([{ ...noMandate, hasMembership: 'membership/930000002-m-1' }]),
+    ],
+    [
+      'a record of another person',
+      () => envelopeResponse([{ ...noMandate, id: 'person/930000009' }]),
+    ],
+    ['two records', () => envelopeResponse([noMandate, noMandate])],
+  ])(
+    'leaves a voter whose member-record read meets %s unmatched and counts the rest',
+    async (_case, answer) => {
+      const fetcher = http({ 'meps/930000002': answer });
+      const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+      expect(breakdownOf(data)).toEqual({
+        mandate_date: '2025-01-21',
+        political_groups: [
+          { political_group: 'PPE', favor: 2, against: 0, abstention: 0 },
+          { political_group: 'Renew', favor: 0, against: 2, abstention: 0 },
+          { political_group: 'S&D', favor: 0, against: 0, abstention: 1 },
+        ],
+        countries: [
+          { country: 'FR', favor: 0, against: 2, abstention: 0 },
+          { country: 'SE', favor: 2, against: 0, abstention: 0 },
+          { country: 'DE', favor: 0, against: 0, abstention: 1 },
+        ],
+        member_record_mep_ids: ['930000001', '930000003'],
+        unmatched_mep_ids: ['930000002'],
+      });
+      expectPositionsBalance(data);
+      expect(data.notice).toBe(
+        `${recordNotice(2)} ${unreadNotice(1, 'their member or group record could not be read')}`,
+      );
+      expect(pathsOf(fetcher)).toEqual([
+        decisionsPath,
+        rosterPath,
+        'meps/930000001',
+        'corporate-bodies/7018',
+        'meps/930000002',
+        'meps/930000003',
+        'corporate-bodies/7035',
+      ]);
+    },
+  );
+
+  it.each([
+    ['a 500, read once', () => new Response('internal trace', { status: 500 })],
+    ['a 404', () => new Response(null, { status: 404 })],
+    [
+      'a 429 asking for a 30-second wait, read once',
+      () => new Response('slow down', { status: 429, headers: { 'retry-after': '30' } }),
+    ],
+    [
+      'an HTML bot-check page answered 200',
+      () =>
+        new Response('<!doctype html><title>Just a moment...</title>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+    ],
+    [
+      'a network failure, read once',
+      () => {
+        throw new TypeError('fetch failed');
+      },
+    ],
+    [
+      'a label published per language',
+      () => envelopeResponse([body('7035', { en: 'Renew Europe' })]),
+    ],
+    ['no label', () => envelopeResponse([{ id: 'org/7035' }])],
+    ['a record of another body', () => envelopeResponse([body('7036', 'Renew')])],
+  ])(
+    'leaves every voter of a group whose record meets %s unmatched, reading it once',
+    async (_case, answer) => {
+      const fetcher = http({ 'corporate-bodies/7035': answer });
+      const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+      expect(breakdownOf(data)).toEqual({
+        mandate_date: '2025-01-21',
+        political_groups: [
+          { political_group: 'PPE', favor: 2, against: 0, abstention: 0 },
+          { political_group: 'Renew', favor: 0, against: 1, abstention: 0 },
+          { political_group: 'S&D', favor: 0, against: 0, abstention: 1 },
+        ],
+        countries: [
+          { country: 'SE', favor: 2, against: 0, abstention: 0 },
+          { country: 'DE', favor: 0, against: 0, abstention: 1 },
+          { country: 'FR', favor: 0, against: 1, abstention: 0 },
+        ],
+        member_record_mep_ids: ['930000001'],
+        unmatched_mep_ids: ['930000002', '930000003'],
+      });
+      expectPositionsBalance(data);
+      expect(data.notice).toBe(
+        `${recordNotice(1)} ${unreadNotice(2, 'their member or group records could not be read')}`,
+      );
+      expect(pathsOf(fetcher)).toEqual([
+        decisionsPath,
+        rosterPath,
+        'meps/930000001',
+        'corporate-bodies/7018',
+        'meps/930000002',
+        'corporate-bodies/7035',
+        'meps/930000003',
+      ]);
+    },
+  );
+
+  const tableOf = (group: string | undefined, code: string | undefined) => ({
+    political_groups:
+      group === 'Renew'
+        ? [
+            { political_group: 'Renew', favor: 1, against: 1, abstention: 0 },
+            { political_group: 'PPE', favor: 1, against: 0, abstention: 0 },
+          ]
+        : [
+            { political_group: 'PPE', favor: 1, against: 0, abstention: 0 },
+            { political_group: 'Renew', favor: 0, against: 1, abstention: 0 },
+            { favor: 1, against: 0, abstention: 0 },
+          ],
+    countries:
+      code === 'DE'
+        ? [
+            { country: 'DE', favor: 1, against: 0, abstention: 0 },
+            { country: 'FR', favor: 0, against: 1, abstention: 0 },
+            { country: 'SE', favor: 1, against: 0, abstention: 0 },
+          ]
+        : [
+            { country: 'FR', favor: 0, against: 1, abstention: 0 },
+            { country: 'SE', favor: 1, against: 0, abstention: 0 },
+            { favor: 1, against: 0, abstention: 0 },
+          ],
+  });
+  it.each([
+    [
+      'group memberships of two groups including the date',
+      [
+        row('930000002-f-3', 'org/7035', 'group', '2024-07-16'),
+        row('930000002-f-4', 'org/7018', 'group', '2025-01-21'),
+        row('930000002-m-2', 'org/ep-10', 'mandate', '2024-07-16', undefined, 'DEU'),
+      ],
+      undefined,
+      'DE',
+    ],
+    [
+      'a group membership that ended the day before',
+      [
+        row('930000002-f-3', 'org/7035', 'group', '2024-07-16', '2025-01-20'),
+        row('930000002-m-2', 'org/ep-10', 'mandate', '2024-07-16', undefined, 'DEU'),
+      ],
+      undefined,
+      'DE',
+    ],
+    [
+      'a group membership starting the day after',
+      [
+        row('930000002-f-3', 'org/7035', 'group', '2025-01-22'),
+        row('930000002-m-2', 'org/ep-10', 'mandate', '2024-07-16', undefined, 'DEU'),
+      ],
+      undefined,
+      'DE',
+    ],
+    [
+      'a represents code outside the country table',
+      [
+        row('930000002-f-3', 'org/7035', 'group', '2024-07-16'),
+        row('930000002-m-2', 'org/ep-10', 'mandate', '2024-07-16', undefined, 'CHE'),
+      ],
+      'Renew',
+      undefined,
+    ],
+    [
+      'mandates representing two countries',
+      [
+        row('930000002-f-3', 'org/7035', 'group', '2024-07-16'),
+        row('930000002-m-2', 'org/ep-10', 'mandate', '2024-07-16', undefined, 'DEU'),
+        row('930000002-m-3', 'org/ep-10', 'mandate', '2025-01-01', undefined, 'AUT'),
+      ],
+      'Renew',
+      undefined,
+    ],
+    [
+      'a mandate publishing no represents',
+      [
+        row('930000002-f-3', 'org/7035', 'group', '2024-07-16'),
+        row('930000002-m-2', 'org/ep-10', 'mandate', '2024-07-16'),
+      ],
+      'Renew',
+      undefined,
+    ],
+    [
+      'two rows of one group including the date, a role change',
+      [
+        row('930000002-f-3', 'org/7035', 'group', '2024-07-16', '2025-01-21'),
+        row('930000002-f-4', 'org/7035', 'group', '2025-01-21'),
+        row('930000002-m-2', 'org/ep-10', 'mandate', '2024-07-16', undefined, 'DEU'),
+      ],
+      'Renew',
+      'DE',
+    ],
+  ])('counts a record voter with %s in the right rows', async (_case, memberships, group, code) => {
+    const fetcher = http(
+      { 'meps/930000002': () => envelopeResponse([record('930000002', memberships)]) },
+      oneOff,
+    );
+    const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+    expect(breakdownOf(data)).toEqual({
+      mandate_date: '2025-01-21',
+      ...tableOf(group, code),
+      member_record_mep_ids: ['930000002'],
+      unmatched_mep_ids: [],
+    });
+    expectPositionsBalance(data, oneOff);
+    // A group record is read only for the one group a member record names for the date.
+    expect(pathsOf(fetcher)).toEqual([
+      decisionsPath,
+      rosterPath,
+      'meps/930000002',
+      ...(group === undefined ? [] : ['corporate-bodies/7035']),
+    ]);
+  });
+
+  it('never takes the country from citizenship or another term', async () => {
+    http(
+      { 'meps/930000002': () => envelopeResponse([{ ...noMandate, citizenship: country('DEU') }]) },
+      oneOff,
+    );
+    const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+    expect(breakdownOf(data)).toEqual({
+      mandate_date: '2025-01-21',
+      ...tableOf('Renew', undefined),
+      member_record_mep_ids: ['930000002'],
+      unmatched_mep_ids: [],
+    });
+  });
+
+  it('stops starting record reads once the remaining deadline cannot cover one', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    const fetcher = http({
+      'meps/930000001': () => {
+        // 1.5 s of the call's 40-second budget remain after this read: too little for another.
+        vi.setSystemTime(start + 38_500);
+        return envelopeResponse([startDay]);
+      },
+    });
+    const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+    expect(breakdownOf(data)).toMatchObject({
+      political_groups: [
+        { political_group: 'PPE', favor: 1, against: 0, abstention: 0 },
+        { political_group: 'Renew', favor: 0, against: 1, abstention: 0 },
+        { political_group: 'S&D', favor: 0, against: 0, abstention: 1 },
+      ],
+      member_record_mep_ids: [],
+      unmatched_mep_ids: ['930000001', '930000002', '930000003'],
+    });
+    expectPositionsBalance(data);
+    expect(data.notice).toBe(
+      unreadNotice(3, "the call's 40-second deadline left no time to read their records"),
+    );
+    expect(pathsOf(fetcher)).toEqual([decisionsPath, rosterPath, 'meps/930000001']);
+  });
+
+  it('degrades a record read the deadline cuts off and starts no further read', async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    const fetcher = http({
+      'meps/930000001': () => {
+        vi.setSystemTime(start + 40_001);
+        return envelopeResponse([startDay]);
+      },
+    });
+    const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+    expect(breakdownOf(data)).toMatchObject({
+      member_record_mep_ids: [],
+      unmatched_mep_ids: ['930000001', '930000002', '930000003'],
+    });
+    expectPositionsBalance(data);
+    expect(data.notice).toBe(
+      unreadNotice(
+        3,
+        "the records of 1 could not be read and the call's 40-second deadline left no time to read the other 2",
+      ),
+    );
+    expect(pathsOf(fetcher)).toEqual([decisionsPath, rosterPath, 'meps/930000001']);
+  });
+
+  it('returns the decision when a member-record body stalls until the operation deadline aborts it', async () => {
+    let now = 1_000_000;
+    const deadline = new AbortController();
+    // Headers arrive, then the body sends one chunk and never another until the deadline fires.
+    const stalled = () => {
+      setTimeout(() => {
+        now += 40_001;
+        deadline.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+      }, 0);
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"data":[{"id":"person/9300'));
+            deadline.signal.addEventListener(
+              'abort',
+              () => controller.error(deadline.signal.reason),
+              {
+                once: true,
+              },
+            );
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/ld+json' } },
+      );
+    };
+    const fetcher = http({ 'meps/930000001': stalled });
+    initEuParliamentService({
+      fetch: fetcher,
+      wait: async () => {},
+      timeout: () => deadline.signal,
+      now: () => now,
+    });
+    const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+    expect(data.decision).toMatchObject({ decision_id: sitting.decision_id });
+    expect(breakdownOf(data)).toMatchObject({
+      member_record_mep_ids: [],
+      unmatched_mep_ids: ['930000001', '930000002', '930000003'],
+    });
+    expectPositionsBalance(data);
+    expect(data.notice).toBe(
+      unreadNotice(
+        3,
+        "the records of 1 could not be read and the call's 40-second deadline left no time to read the other 2",
+      ),
+    );
+    expect(pathsOf(fetcher)).toEqual([decisionsPath, rosterPath, 'meps/930000001']);
+  });
+
+  it.each([
+    ['an AbortError on a member-record read', 'meps/930000002', 'AbortError'],
+    ['a classified cancellation on a member-record read', 'meps/930000002', 'classified'],
+    ['an AbortError on a group-record read', 'corporate-bodies/7035', 'AbortError'],
+  ] as const)('fails the call when the caller cancels with %s', async (_case, path, kind) => {
+    const controller = new AbortController();
+    const fetcher = http({
+      [path]: () => {
+        controller.abort(
+          kind === 'AbortError'
+            ? new DOMException('Stop records', 'AbortError')
+            : new McpError(JsonRpcErrorCode.RequestCancelled, 'Stop records'),
+        );
+        return envelopeResponse([path.startsWith('meps/') ? noMandate : bodies['7035']]);
+      },
+    });
+    const result = await runToolContract(getPlenaryVotesTool, input, {
+      context: { signal: controller.signal },
+    });
+    expect(result).toMatchObject({
+      isError: true,
+      structuredContent: { error: { code: JsonRpcErrorCode.RequestCancelled } },
+    });
+    expect(contractText(result)).toContain('Stop records');
+    expect(pathsOf(fetcher).at(-1)).toBe(path);
+  });
+
+  it('rethrows a caller cancellation whose reason is an McpError instead of leaving the voter unmatched', async () => {
+    const controller = new AbortController();
+    const reason = new McpError(JsonRpcErrorCode.RequestCancelled, 'Stop records');
+    const fetcher = http({
+      'meps/930000001': () => {
+        controller.abort(reason);
+        return envelopeResponse([startDay]);
+      },
+    });
+    await expect(
+      getPlenaryVotesTool.handler(
+        getPlenaryVotesTool.input.parse(input),
+        createMockContext({ errors: getPlenaryVotesTool.errors, signal: controller.signal }),
+      ),
+    ).rejects.toBe(reason);
+    expect(pathsOf(fetcher)).toEqual([decisionsPath, rosterPath, 'meps/930000001']);
+  });
+
+  it('fails the call on an unclassified throw during a record read', async () => {
+    http({
+      'meps/930000002': () => {
+        throw new RangeError('Record responder broke an invariant');
+      },
+    });
+    const result = await runToolContract(getPlenaryVotesTool, input);
+    expect(result.isError).toBe(true);
+    expect(contractText(result)).toContain('Record responder broke an invariant');
+  });
+
+  it('advertises unmatched_mep_ids as voters whose records went unread, the deadline included', () => {
+    const described = z.object({ description: z.string() });
+    const advertised = z
+      .object({
+        properties: z.object({
+          breakdown: z.object({
+            properties: z.object({
+              unmatched_mep_ids: described,
+              member_record_mep_ids: described,
+            }),
+          }),
+        }),
+      })
+      .parse(z.toJSONSchema(getPlenaryVotesTool.output, { io: 'output' })).properties
+      .breakdown.properties;
+    // The unread notice names the deadline as a reason; the advertised field must not narrow it.
+    expect(advertised.unmatched_mep_ids.description).toContain(
+      'whose member or group record could not be read or the deadline cut off',
+    );
   });
 });
 
@@ -3059,6 +3767,150 @@ describe('euparl_get_plenary_votes agenda items', () => {
   });
 });
 
+describe('euparl_get_plenary_votes activity types', () => {
+  const activity = 'def/ep-activities/PLENARY_ACTIVITY';
+  const vote = 'def/ep-activities/PLENARY_VOTE';
+  /** `records` with the types of the record `id` replaced by several, as 2023 minutes items publish. */
+  const retyped = (records: readonly unknown[], id: string, types: readonly string[]) =>
+    records.map((published) => {
+      const record = z.record(z.string(), z.unknown()).parse(published);
+      return record.id === id ? { ...record, had_activity_type: [...types] } : record;
+    });
+
+  it.each([[[activity, plenaryVoteResults]], [[plenaryVoteResults, activity]]] as const)(
+    'lists a vote item typed %j in published order',
+    async (types) => {
+      installToolHttp(() => envelopeResponse(retyped(voteResults0313(), item0313(942382), types)));
+      const data = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, { ...voteItems0313, limit: 100 }),
+      );
+      expect(data.vote_items).toEqual([budgetItem, armeniaItem, transportItem, aiActItem]);
+    },
+  );
+
+  it('counts a vote item typed with several values toward the sitting completeness check', async () => {
+    // The multi-typed item alone embeds the sitting's list, which names an item the read omits.
+    installToolHttp(() =>
+      envelopeResponse(
+        retyped(voteResults0313({ items: [942382], listed: [942382, 941746] }), item0313(942382), [
+          activity,
+          plenaryVoteResults,
+        ]),
+      ),
+    );
+    const result = await runToolContract(getPlenaryVotesTool, voteItems0313);
+    expectErrorTwin(
+      result,
+      'upstream_paging_stalled',
+      stalledHint,
+      JsonRpcErrorCode.ServiceUnavailable,
+    );
+    expect(contractText(result)).toContain(
+      'Parliament returned 1 of the 2 vote items this sitting lists.',
+    );
+  });
+
+  it('leaves out a roll-call request whose several types do not include PLENARY_VOTE_RESULTS', async () => {
+    installToolHttp(() =>
+      envelopeResponse(
+        retyped(voteResults0313(), `${item0313(941757)}-RCV-1`, [
+          'def/ep-activities/REQUEST_VOTE_ROLLCALL',
+          activity,
+        ]),
+      ),
+    );
+    const data = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, { ...voteItems0313, limit: 100 }),
+    );
+    expect(data.vote_items).toEqual([budgetItem, armeniaItem, transportItem, aiActItem]);
+  });
+
+  /** 2026-11-24 with the 12:00 time slot and V-69 each publishing two types; `reverse` flips both. */
+  const multiTypeAgenda = (reverse = false) => {
+    const order = (types: string[]) => (reverse ? types.toReversed() : types);
+    return retyped(
+      retyped(agenda1124(), `${sitting1124}-TF-1200`, order([activity, meetingPart])),
+      agendaItem1124('V-69'),
+      order([vote, activity]),
+    );
+  };
+  const typedV69 = agendaRow('V-69', {
+    activity_type_values: [activity, vote],
+    label: rowV69.label,
+    order: rowV69.order,
+    start_time: rowV69.start_time,
+    procedure_ids: rowV69.procedure_ids,
+    document_ids: rowV69.document_ids,
+  });
+
+  it('reads a slot typed with several values as a slot and keeps every type of an item, in either order', async () => {
+    installToolHttp((_url, _init, index) => envelopeResponse(multiTypeAgenda(index % 2 === 1)));
+    const forwardWire = await runToolContract(getPlenaryVotesTool, {
+      ...agenda1124Input,
+      limit: 100,
+    });
+    const forward = expectSuccessTwin(forwardWire);
+    expect(forward.agenda_items).toEqual([rowD76, rowD79, typedV69, rowD8]);
+    expect(forward.totalCount).toBe(4);
+    expect(contractText(forwardWire)).toContain(
+      'result.agenda_items[2].activity_type_values[1]: ` "def/ep-activities/PLENARY_VOTE" `',
+    );
+    expect(contractText(forwardWire)).not.toContain('-TF-');
+    const reversed = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, { ...agenda1124Input, limit: 100 }),
+    );
+    expect(reversed.agenda_items).toEqual(forward.agenda_items);
+    const snapshot = snapshotOf(forward);
+    expect(snapshotOf(reversed)).toBe(snapshot);
+    const second = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, {
+        ...agenda1124Input,
+        limit: 2,
+        offset: 2,
+        snapshot,
+      }),
+    );
+    expect(second).toMatchObject({
+      agenda_items: [typedV69, rowD8],
+      page: { returned: 2, has_more: false, snapshot },
+    });
+  });
+
+  it('parses sittings and decisions that publish several activity types, which neither outputs', async () => {
+    const read = async (types: string | string[]) => {
+      installToolHttp((url) =>
+        envelopeResponse([
+          url.pathname === '/api/v2/meetings'
+            ? {
+                id: 'eli/dl/event/MTG-PL-2025-01-15',
+                activity_id: 'MTG-PL-2025-01-15',
+                activity_date: '2025-01-15',
+                had_activity_type: types,
+              }
+            : { ...decisionRecord, had_activity_type: types },
+        ]),
+      );
+      const sittings = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, { mode: 'sittings', year: 2025 }),
+      ).sittings;
+      const { decisions } = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, { sitting_id: '2025-01-15' }),
+      );
+      return { sittings, decisions };
+    };
+    const single = await read('def/ep-activities/PLENARY_OUTCOME');
+    expect(single.sittings).toEqual([
+      {
+        sitting_id: 'MTG-PL-2025-01-15',
+        date: '2025-01-15',
+        source_url: 'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2025-01-15',
+      },
+    ]);
+    expect(single.decisions).toMatchObject([{ decision_id: 'MTG-PL-2025-01-15-DEC-900001' }]);
+    expect(await read(['def/ep-activities/PLENARY_OUTCOME', activity])).toEqual(single);
+  });
+});
+
 describe('euparl_get_plenary_votes vote items', () => {
   it('lists published vote items in order from one unpaged vote-results read', async () => {
     const fetcher = installToolHttp(() => envelopeResponse(voteResults0313()));
@@ -3471,5 +4323,361 @@ describe('euparl_get_plenary_votes vote items', () => {
       JsonRpcErrorCode.ValidationError,
     );
     expect(fetcher).not.toHaveBeenCalled();
+  });
+});
+
+const decisions0115 = '/api/v2/meetings/MTG-PL-2025-01-15/decisions';
+
+describe('euparl_get_plenary_votes decision_id sitting date', () => {
+  it.each([
+    ['MTG-PL-2025-01-15-DEC-900001', '2025-01-15'],
+    ['eli/dl/event/MTG-PL-2025-01-15-DEC-900001', 'MTG-PL-2025-01-15'],
+    [
+      'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2025-01-15-DEC-900001',
+      'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2025-01-15',
+    ],
+  ])(
+    'reads decision_id %s of its own sitting %s once per call in decision and voters modes',
+    async (decision_id, sitting_id) => {
+      const fetcher = installToolHttp(() => envelopeResponse([decisionRecord]));
+      const record = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, { mode: 'decision', sitting_id, decision_id }),
+      );
+      expect(record).toMatchObject({
+        sitting_id: 'MTG-PL-2025-01-15',
+        decision_id: 'MTG-PL-2025-01-15-DEC-900001',
+        decision: { decision_id: 'MTG-PL-2025-01-15-DEC-900001', favor: 2 },
+      });
+      const voters = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, {
+          mode: 'voters',
+          sitting_id,
+          decision_id,
+          position: 'favor',
+        }),
+      );
+      expect(voters).toMatchObject({
+        decision_id: 'MTG-PL-2025-01-15-DEC-900001',
+        voters: [{ mep_id: '900000001' }, { mep_id: '900000002' }],
+        available: true,
+        totalCount: 2,
+      });
+      expect(requestPaths(fetcher)).toEqual([decisions0115, decisions0115]);
+    },
+  );
+
+  it.each([
+    'EXAMPLE-SECOND',
+    'eli/dl/event/EXAMPLE-SECOND',
+    'https://data.europarl.europa.eu/eli/dl/event/EXAMPLE-SECOND',
+    'mtg-pl-2024-03-13-dec-166051',
+    'MTG-PL-2024-03-13',
+  ])(
+    'reads the sitting for decision_id %s, which carries no MTG-PL-YYYY-MM-DD- prefix, and fails decision_not_found when absent',
+    async (decision_id) => {
+      for (const mode of ['decision', 'voters'] as const) {
+        const fetcher = installToolHttp(() => envelopeResponse([decisionRecord]));
+        expectErrorTwin(
+          await runToolContract(getPlenaryVotesTool, {
+            mode,
+            sitting_id: '2025-01-15',
+            decision_id,
+            ...(mode === 'voters' && { position: 'favor' }),
+          }),
+          'decision_not_found',
+          missingHint,
+          JsonRpcErrorCode.NotFound,
+        );
+        expect(requestPaths(fetcher)).toEqual([decisions0115]);
+      }
+    },
+  );
+
+  it('returns a decision whose ID carries no sitting date from the sitting that publishes it', async () => {
+    const fetcher = installToolHttp(() =>
+      envelopeResponse([decisionRecord, { id: 'eli/dl/event/EXAMPLE-SECOND' }]),
+    );
+    const data = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, {
+        mode: 'decision',
+        sitting_id: '2025-01-15',
+        decision_id: 'EXAMPLE-SECOND',
+      }),
+    );
+    expect(data).toMatchObject({
+      decision_id: 'EXAMPLE-SECOND',
+      decision: { decision_id: 'EXAMPLE-SECOND' },
+    });
+    expect(requestPaths(fetcher)).toEqual([decisions0115]);
+  });
+
+  it.each([
+    [
+      'decision',
+      'MTG-PL-2024-03-13-DEC-166051',
+      '2024-03-12',
+      {},
+      'decision_id "MTG-PL-2024-03-13-DEC-166051" belongs to the 2024-03-13 sitting, not to sitting_id "2024-03-12"; both must name the same sitting.',
+    ],
+    [
+      'decision',
+      'eli/dl/event/MTG-PL-2024-03-13-DEC-166051',
+      'MTG-PL-2024-03-12',
+      {},
+      'decision_id "eli/dl/event/MTG-PL-2024-03-13-DEC-166051" belongs to the 2024-03-13 sitting, not to sitting_id "MTG-PL-2024-03-12"; both must name the same sitting.',
+    ],
+    [
+      'decision',
+      'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-13-DEC-166051',
+      'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-12',
+      { breakdown: true },
+      'decision_id "https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-13-DEC-166051" belongs to the 2024-03-13 sitting, not to sitting_id "https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-12"; both must name the same sitting.',
+    ],
+    [
+      'voters',
+      'MTG-PL-2024-03-13-DEC-166051',
+      '2024-03-12',
+      { position: 'favor' },
+      'decision_id "MTG-PL-2024-03-13-DEC-166051" belongs to the 2024-03-13 sitting, not to sitting_id "2024-03-12"; both must name the same sitting.',
+    ],
+    [
+      'voters',
+      'eli/dl/event/MTG-PL-2024-03-13-DEC-166051',
+      'eli/dl/event/MTG-PL-2024-03-12',
+      { position: 'against' },
+      'decision_id "eli/dl/event/MTG-PL-2024-03-13-DEC-166051" belongs to the 2024-03-13 sitting, not to sitting_id "eli/dl/event/MTG-PL-2024-03-12"; both must name the same sitting.',
+    ],
+    [
+      'voters',
+      'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-13-DEC-166051',
+      '2024-03-12',
+      { position: 'intended_favor', resolve_names: true, roster_term: 9 },
+      'decision_id "https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-13-DEC-166051" belongs to the 2024-03-13 sitting, not to sitting_id "2024-03-12"; both must name the same sitting.',
+    ],
+  ] as const)(
+    'rejects %s decision_id %s dated off sitting_id %s before HTTP, quoting both values',
+    async (mode, decision_id, sitting_id, extra, message) => {
+      const fetcher = installToolHttp(() => envelopeResponse([]));
+      const result = await runToolContract(getPlenaryVotesTool, {
+        mode,
+        sitting_id,
+        decision_id,
+        ...extra,
+      });
+      expectErrorTwin(
+        result,
+        'invalid_filter',
+        'Retry with sitting_id 2024-03-13, the date in decision_id.',
+        JsonRpcErrorCode.ValidationError,
+      );
+      expect(result.structuredContent).toMatchObject({ error: { message } });
+      expect(contractText(result)).toContain(message);
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe('euparl_get_plenary_votes voters name resolution without a named voter', () => {
+  const provenance =
+    'Names are published identities in the selected term roster, not proof of spelling or affiliation on the vote date.';
+  const zeroResolution = (term: number, sitting_date: string) => ({
+    scope: 'parliamentary_term',
+    term,
+    sitting_date,
+    resolved: 0,
+    unresolved: 0,
+  });
+  const unpublished = {
+    ...selected,
+    mode: 'voters',
+    position: 'intended_abstention',
+    resolve_names: true,
+    roster_term: 9,
+  } as const;
+  const unpublishedDecision = { ...decisionRecord, had_voter_intended_abstention: undefined };
+  /** structuredContent the previous release returned for a position Parliament does not publish. */
+  const unpublishedResult = {
+    mode: 'voters',
+    sitting_id: 'MTG-PL-2025-01-15',
+    decision_id: 'MTG-PL-2025-01-15-DEC-900001',
+    position: 'intended_abstention',
+    voters: [],
+    page: {
+      offset: 0,
+      limit: 20,
+      returned: 0,
+      has_more: false,
+      snapshot: '10b18c87be3dffa8a86508159290b8dd7976d485ba2783608a19f70582dc8299',
+    },
+    voter_resolution: zeroResolution(9, '2025-01-15'),
+    appliedFilters: {
+      mode: 'voters',
+      sitting_id: 'MTG-PL-2025-01-15',
+      language: 'en',
+      decision_id: 'MTG-PL-2025-01-15-DEC-900001',
+      position: 'intended_abstention',
+      resolve_names: true,
+      roster_term: 9,
+    },
+    notice: `${provenance} This voter position array was not published in the response.`,
+    available: false,
+  };
+  /** Live shape of MTG-PL-2019-01-14-DEC-100087: each recorded voter array holds only "person/". */
+  const unnamed20190114 = {
+    id: 'eli/dl/event/MTG-PL-2019-01-14-DEC-100087',
+    type: 'Vote',
+    activity_date: '2019-01-14',
+    activity_id: 'MTG-PL-2019-01-14-DEC-100087',
+    decision_method: 'def/ep-decision-methods/VOTE_ELECTRONIC_ROLLCALL',
+    had_voter_abstention: ['person/'],
+    had_voter_against: ['person/'],
+    had_voter_favor: ['person/'],
+    number_of_votes_abstention: 18,
+    number_of_votes_against: 153,
+    number_of_votes_favor: 143,
+  };
+  const voters0115 = { ...selected, mode: 'voters', resolve_names: true, roster_term: 9 } as const;
+  /** Positions that name no voter, each with the output the previous release returned for it. */
+  const zeroVoterCases = [
+    [
+      'an unpublished position',
+      [unpublishedDecision],
+      unpublished,
+      {
+        voters: [],
+        available: false,
+        voter_resolution: zeroResolution(9, '2025-01-15'),
+        notice: `${provenance} This voter position array was not published in the response.`,
+      },
+    ],
+    [
+      'a published empty position',
+      [decisionRecord],
+      { ...voters0115, position: 'abstention' },
+      {
+        voters: [],
+        available: true,
+        totalCount: 0,
+        voter_resolution: zeroResolution(9, '2025-01-15'),
+        notice: provenance,
+      },
+    ],
+    [
+      'a position of entries naming no person',
+      [unnamed20190114],
+      {
+        sitting_id: '2019-01-14',
+        decision_id: 'MTG-PL-2019-01-14-DEC-100087',
+        mode: 'voters',
+        position: 'favor',
+        resolve_names: true,
+        roster_term: 8,
+      },
+      {
+        voters: [],
+        available: true,
+        totalCount: 0,
+        voter_resolution: zeroResolution(8, '2019-01-14'),
+        notice: `${provenance} Parliament publishes voter entries that name no person (person/ with no identifier) on some decisions; they are left out of voters, voter_counts and mep_position, and favor, against and abstention keep the published tallies.`,
+      },
+    ],
+    [
+      'a position of malformed person references',
+      [{ ...decisionRecord, had_voter_favor: ['person/abc'] }],
+      { ...voters0115, position: 'favor' },
+      {
+        voters: [],
+        available: true,
+        totalCount: 0,
+        voter_resolution: zeroResolution(9, '2025-01-15'),
+        notice: `Parliament published a malformed person reference "person/abc" on MTG-PL-2025-01-15-DEC-900001; the reference was omitted. ${provenance}`,
+      },
+    ],
+  ] as const;
+  /** Decisions route answers `decisions`; the roster route serves the roster or fails like an unreadable one. */
+  const http = (decisions: readonly unknown[], roster: 'served' | 'failing') =>
+    installToolHttp((url) =>
+      url.pathname.endsWith('/decisions')
+        ? envelopeResponse([...decisions])
+        : roster === 'served'
+          ? envelopeResponse(rosterRecords)
+          : new Response(null, { status: 500 }),
+    );
+
+  it('returns the previous structuredContent for an unpublished position with resolve_names', async () => {
+    http([unpublishedDecision], 'served');
+    expect(expectSuccessTwin(await runToolContract(getPlenaryVotesTool, unpublished))).toEqual(
+      unpublishedResult,
+    );
+  });
+
+  it.each(zeroVoterCases)(
+    'keeps voter_resolution with zero counts for %s',
+    async (_case, decisions, input, expected) => {
+      http(decisions, 'served');
+      const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+      expect(data).toMatchObject(expected);
+      if (!('totalCount' in expected)) expect(data).not.toHaveProperty('totalCount');
+    },
+  );
+
+  it.each(zeroVoterCases)(
+    'reads no roster for %s, so an unreadable roster cannot fail the call',
+    async (_case, decisions, input, expected) => {
+      const fetcher = http(decisions, 'failing');
+      const data = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+      expect(data).toMatchObject(expected);
+      if (!('totalCount' in expected)) expect(data).not.toHaveProperty('totalCount');
+      expect(requestPaths(fetcher)).toEqual([
+        `/api/v2/meetings/MTG-PL-${input.sitting_id}/decisions`,
+      ]);
+    },
+  );
+
+  it('returns the previous structuredContent for an unpublished position without the roster', async () => {
+    const fetcher = http([unpublishedDecision], 'failing');
+    expect(expectSuccessTwin(await runToolContract(getPlenaryVotesTool, unpublished))).toEqual(
+      unpublishedResult,
+    );
+    expect(requestPaths(fetcher)).toEqual([decisions0115]);
+  });
+
+  it('continues past the end of a published empty position on its snapshot, without the roster', async () => {
+    const fetcher = http([decisionRecord], 'failing');
+    const input = { ...voters0115, position: 'abstention' } as const;
+    const first = expectSuccessTwin(await runToolContract(getPlenaryVotesTool, input));
+    const next = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, {
+        ...input,
+        offset: 20,
+        snapshot: snapshotOf(first),
+      }),
+    );
+    expect(next).toMatchObject({
+      voters: [],
+      page: { offset: 20, returned: 0, has_more: false, snapshot: snapshotOf(first) },
+      voter_resolution: zeroResolution(9, '2025-01-15'),
+      available: true,
+      totalCount: 0,
+    });
+    expect(requestPaths(fetcher)).toEqual([decisions0115, decisions0115]);
+  });
+
+  it('still reads the roster once when the position names a voter', async () => {
+    const fetcher = http([decisionRecord], 'served');
+    const data = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, { ...voters0115, position: 'favor' }),
+    );
+    expect(data).toMatchObject({
+      voters: [
+        { mep_id: '900000001', name: 'Alex EXAMPLE' },
+        { mep_id: '900000002', name: 'Élodie DEMO' },
+      ],
+      voter_resolution: { ...zeroResolution(9, '2025-01-15'), resolved: 2 },
+      available: true,
+      totalCount: 2,
+      notice: provenance,
+    });
+    expect(requestPaths(fetcher)).toEqual([decisions0115, '/api/v2/meps']);
   });
 });

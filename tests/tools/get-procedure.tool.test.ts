@@ -667,3 +667,180 @@ describe('euparl_get_procedure contract', () => {
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
 });
+
+describe('euparl_get_procedure activity types', () => {
+  const vote = 'def/ep-activities/PLENARY_VOTE';
+  const activity = 'def/ep-activities/PLENARY_ACTIVITY';
+  const procedure_id = '2022-0051';
+  /**
+   * 2022-0051 trimmed to its 2023-06-01 events: the minutes vote item publishes two activity types
+   * beside single-type events, as on /procedures/2022-0051, and one agenda entry is given two as
+   * well. `reverse` flips every multi-type array: the sitting's minutes route lists that item's
+   * types in the other order.
+   */
+  const multiTypeProcedure = (reverse = false) => {
+    const types = (values: string[]) => (reverse ? values.toReversed() : values);
+    return {
+      id: 'eli/dl/proc/2022-0051',
+      process_id: '2022-0051',
+      label: '2022/0051(COD)',
+      consists_of: [
+        {
+          id: 'eli/dl/event/MTG-PL-2023-06-01-VOT-ITM-939184',
+          activity_date: '2023-06-01',
+          had_activity_type: 'def/ep-activities/PLENARY_VOTE_RESULTS',
+        },
+        {
+          id: 'eli/dl/event/MTG-PL-2023-06-01-PVCRE-ITM-6-4',
+          activity_id: 'MTG-PL-2023-06-01-PVCRE-ITM-6-4',
+          activity_date: '2023-06-01',
+          had_activity_type: types([vote, activity]),
+          based_on_a_realization_of: ['eli/dl/doc/C-9-2022-0050', 'eli/dl/doc/A-9-2023-0184'],
+          recorded_in_a_realization_of: ['eli/dl/doc/PV-9-2023-06-01-ITM-006-04'],
+        },
+        {
+          id: 'eli/dl/event/2022-0051-DEC-DCPL-2023-06-01',
+          activity_date: '2023-06-01',
+          had_activity_type: 'def/ep-activities/PLENARY_AMEND',
+        },
+      ],
+      had_participation: [
+        { id: 'eli/dl/participation/P-1', had_participant_person: ['person/900000001'] },
+      ],
+      was_scheduled_in: [
+        {
+          id: 'eli/dl/event/MTG-PL-2023-06-01-OJ-ITM-V-12',
+          activity_date: '2023-06-01',
+          notation_agendaPoint: 'V-12',
+          had_activity_type: types([vote, activity]),
+        },
+        {
+          id: 'eli/dl/event/MTG-PL-2023-05-31-OJ-ITM-D-12',
+          activity_date: '2023-05-31',
+          notation_agendaPoint: 'D-12',
+          had_activity_type: 'def/ep-activities/PLENARY_DEBATE',
+        },
+      ],
+    };
+  };
+  const events = [
+    {
+      id: '2022-0051-DEC-DCPL-2023-06-01',
+      date: '2023-06-01',
+      activity_type: 'def/ep-activities/PLENARY_AMEND',
+      document_ids: [],
+      sitting_ids: [],
+    },
+    {
+      id: 'MTG-PL-2023-06-01-PVCRE-ITM-6-4',
+      date: '2023-06-01',
+      activity_type_values: [activity, vote],
+      document_ids: ['A-9-2023-0184', 'C-9-2022-0050', 'PV-9-2023-06-01-ITM-006-04'],
+      sitting_ids: [],
+    },
+    {
+      id: 'MTG-PL-2023-06-01-VOT-ITM-939184',
+      date: '2023-06-01',
+      activity_type: 'def/ep-activities/PLENARY_VOTE_RESULTS',
+      document_ids: [],
+      sitting_ids: [],
+    },
+  ];
+  const agendaItems = [
+    {
+      agenda_item_id: 'MTG-PL-2023-05-31-OJ-ITM-D-12',
+      date: '2023-05-31',
+      activity_type: 'def/ep-activities/PLENARY_DEBATE',
+      agenda_point: 'D-12',
+      document_ids: [],
+    },
+    {
+      agenda_item_id: 'MTG-PL-2023-06-01-OJ-ITM-V-12',
+      date: '2023-06-01',
+      activity_type_values: [activity, vote],
+      agenda_point: 'V-12',
+      document_ids: [],
+    },
+  ];
+
+  it('answers every section of a procedure whose vote event publishes two activity types', async () => {
+    installToolHttp(() => envelopeResponse([multiTypeProcedure()]));
+    const overview = expectSuccessTwin(await runToolContract(getProcedureTool, { procedure_id }));
+    expect(overview).toMatchObject({
+      found: true,
+      reference: '2022/0051(COD)',
+      available_sections: [
+        { name: 'events', count: 3 },
+        { name: 'participants', count: 1 },
+        { name: 'documents', count: 3 },
+        { name: 'agenda_items', count: 2 },
+      ],
+    });
+    for (const section of ['participants', 'documents'] as const)
+      expect(
+        expectSuccessTwin(await runToolContract(getProcedureTool, { procedure_id, section })),
+      ).toMatchObject({ found: true, totalCount: section === 'documents' ? 3 : 1 });
+    const eventsWire = await runToolContract(getProcedureTool, { procedure_id, section: 'events' });
+    expect(expectSuccessTwin(eventsWire).events).toEqual(events);
+    expect(contractText(eventsWire)).toContain(
+      'result.events[1].activity_type_values[0]: ` "def/ep-activities/PLENARY_ACTIVITY" `\n\nresult.events[1].activity_type_values[1]: ` "def/ep-activities/PLENARY_VOTE" `',
+    );
+    expect(contractText(eventsWire)).not.toContain('result.events[1].activity_type:');
+    const agenda = expectSuccessTwin(
+      await runToolContract(getProcedureTool, { procedure_id, section: 'agenda_items' }),
+    );
+    expect(agenda.agenda_items).toEqual(agendaItems);
+  });
+
+  it.each([
+    ['events', events],
+    ['agenda_items', agendaItems],
+  ] as const)(
+    'returns the same %s pages and snapshot whichever order the activity types arrive in',
+    async (section, expected) => {
+      installToolHttp((_url, _init, index) =>
+        envelopeResponse([multiTypeProcedure(index % 2 === 1)]),
+      );
+      const forward = expectSuccessTwin(
+        await runToolContract(getProcedureTool, { procedure_id, section }),
+      );
+      const reversed = expectSuccessTwin(
+        await runToolContract(getProcedureTool, { procedure_id, section }),
+      );
+      expect(forward[section]).toEqual(expected);
+      expect(reversed[section]).toEqual(expected);
+      const snapshot = snapshotOf(forward);
+      expect(snapshotOf(reversed)).toBe(snapshot);
+      // One row per page, the upstream order flipping on every request.
+      const rows: unknown[] = [];
+      for (let offset = 0; offset < expected.length; offset++) {
+        const page = expectSuccessTwin(
+          await runToolContract(getProcedureTool, {
+            procedure_id,
+            section,
+            limit: 1,
+            offset,
+            ...(offset > 0 && { snapshot }),
+          }),
+        );
+        expect(snapshotOf(page)).toBe(snapshot);
+        expect(page).toMatchObject({
+          totalCount: expected.length,
+          page: { returned: 1, has_more: offset < expected.length - 1 },
+        });
+        rows.push(...z.array(z.unknown()).parse(page[section]));
+      }
+      expect(rows).toEqual(expected);
+      const past = expectSuccessTwin(
+        await runToolContract(getProcedureTool, {
+          procedure_id,
+          section,
+          offset: expected.length,
+          snapshot,
+        }),
+      );
+      expect(past[section]).toEqual([]);
+      expect(past.page).toMatchObject({ returned: 0, has_more: false, snapshot });
+    },
+  );
+});

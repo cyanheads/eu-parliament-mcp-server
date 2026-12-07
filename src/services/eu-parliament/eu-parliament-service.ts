@@ -17,6 +17,7 @@ import {
   type Envelope,
   EuParliamentClient,
   type Operation,
+  operationTimeoutMs,
 } from './eu-parliament-client.js';
 import {
   activityId,
@@ -28,11 +29,14 @@ import {
   documentInputIds,
   type FamilyRelations,
   field,
+  hasActivityType,
   type IdInput,
+  intervalIncludes,
   type LocalizedText,
   listedVoteItems,
   localized,
   localPage,
+  memberRecordAffiliation,
   normalizeAdoptedTextRow,
   normalizeAgendaItem,
   normalizeDecision,
@@ -56,11 +60,13 @@ import {
   procedureIds,
   type RecordedVoters,
   recordedVoters,
+  references,
   searchResultWindow,
   slotAgendaItems,
   sourceUrl,
   unnamedVotersNotice,
   upstreamPage,
+  type VoterPlacement,
   type VoterPosition,
   voterBreakdown,
 } from './eu-parliament-normalization.js';
@@ -76,6 +82,7 @@ import {
   type ReferenceEntry,
   type ReferenceTopic,
   referenceEntries,
+  representedCountry,
 } from './eu-parliament-reference.js';
 import {
   adoptedTextRowSchema,
@@ -420,6 +427,19 @@ function emptyNotice(offset: number, collection: PagedCollection, noMatch: strin
     ? `The page at offset ${offset} returned no ${pageCaps[collection].noun}. Restart at offset 0 or return to the previous page.`
     : noMatch;
 }
+/**
+ * The sentence a keyword search's offset-0 empty notice carries after its first, with its leading
+ * space, else empty: Parliament matches keywords only in the language sent as `search-language`,
+ * which is the requested language.
+ */
+function keywordLanguage(keywords: boolean, language: string): string {
+  return keywords
+    ? ` Keywords were matched in language ${language}; set language to the language of the query words.`
+    : '';
+}
+/** Only a keyword page with rows carries it; an empty page has no order to disclose. */
+const relevanceOrder =
+  'Keyword searches retain upstream relevance order; pages can repeat or omit records as ordering changes.';
 const documentEndpoints = {
   adopted_texts: 'adopted-texts',
   committee: 'committee-documents',
@@ -605,8 +625,8 @@ function sittingVoteItems(
   language: string,
   notices: string[],
 ) {
-  const items = raws.filter(
-    (raw) => raw.had_activity_type?.split('/').at(-1) === 'PLENARY_VOTE_RESULTS',
+  const items = raws.filter((raw) =>
+    hasActivityType(raw.had_activity_type, 'PLENARY_VOTE_RESULTS'),
   );
   const returned = new Set(items.map((raw) => sourceUrl(raw.id)));
   const sittingList = new Set(items.flatMap((raw) => listedVoteItems(raw, sitting_id)));
@@ -624,8 +644,7 @@ function sittingVoteItems(
  * makes the read incomplete.
  */
 function sittingAgendaItems(raws: RawAgendaRecord[], language: string, notices: string[]) {
-  const isSlot = (raw: RawAgendaRecord) =>
-    raw.had_activity_type?.split('/').at(-1) === 'MEETING_PART';
+  const isSlot = (raw: RawAgendaRecord) => hasActivityType(raw.had_activity_type, 'MEETING_PART');
   const slots = raws.filter(isSlot);
   const items = raws.filter((raw) => !isSlot(raw));
   const returned = new Set(items.map((raw) => sourceUrl(raw.id)));
@@ -656,6 +675,11 @@ function sittingAgendaItems(raws: RawAgendaRecord[], language: string, notices: 
 
 /** Rows per aligned upstream page; every aligned search reads this geometry whatever the caller's limit. */
 const alignedPageSize = 100;
+/**
+ * Remaining operation deadline below which no best-effort member or group record read starts: one
+ * 700 ms request slot plus a member-record response, typically 0.4–0.7 s.
+ */
+const recordReadReserveMs = 2_000;
 /** Orders document-family rows by canonical document ID, the order of each aligned page. */
 function byDocumentId(a: { id: string; identifier?: string | undefined }, b: typeof a) {
   return compareText(
@@ -1173,10 +1197,6 @@ export class EuParliamentService {
         language: paging.language,
       }),
     };
-    if (source === 'adopted_texts' && keywords)
-      notices.push(
-        'Keyword searches retain upstream relevance order; pages can repeat or omit records as ordering changes.',
-      );
     const { items, total } =
       source === 'adopted_texts'
         ? await this.adoptedTextRows(query, keywords, paging, operation, notices)
@@ -1188,19 +1208,31 @@ export class EuParliamentService {
                 items: response.data.map(normalizeDocumentSummary),
                 total: response.total,
               }));
-    if (!items.length)
+    if (!items.length) {
+      // Only committee and plenary route keywords to adopted_texts; they reject text and title.
+      const matchedIn = keywordLanguage(keywords, paging.language);
       notices.push(
         source === 'mep_declarations'
           ? emptyNotice(
               paging.offset,
               'declarations',
-              'No MEP declarations matched. Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.',
+              `No MEP declarations matched.${matchedIn} Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.`,
             )
           : emptyNotice(
               paging.offset,
               'documents',
-              'No documents matched. Remove a named filter, or call euparl_list_reference with topic document_types; keyword search is available only for adopted_texts.',
+              `No documents matched.${matchedIn} Remove a named filter, or call euparl_list_reference with topic document_types${source === 'adopted_texts' ? '' : '; keyword search is available only for adopted_texts'}.`,
             ),
+      );
+    }
+    /**
+     * Parliament's adopted-text related-process-id index misses texts whose own records name the
+     * procedure, so its rows and total cannot stand for the procedure's adopted texts; the
+     * declaration index has shown no such gap.
+     */
+    if (source === 'adopted_texts' && related_process_id)
+      notices.push(
+        "Parliament's related-process-id index can leave out adopted texts a procedure links, and can return none for a procedure that has some; euparl_get_procedure with section documents lists every TA- document the procedure links.",
       );
     // A declaration page at the window edge matches over 100, so its repeat-and-omit notice names the filters.
     const paged = windowed
@@ -1216,9 +1248,10 @@ export class EuParliamentService {
   }
 
   /**
-   * Adopted-text rows in the requested language: keyword searches keep relevance order; other
-   * searches read aligned pages reordered by document_id, since `language=` returns the page set
-   * of the sorted list in varying order. Returned rows without a title in that language are counted.
+   * Adopted-text rows in the requested language: keyword searches keep relevance order, disclosed
+   * on a page with rows; other searches read aligned pages reordered by document_id, since
+   * `language=` returns the page set of the sorted list in varying order. Returned rows without a
+   * title in that language are counted.
    */
   private async adoptedTextRows(
     query: Record<string, string | number | undefined>,
@@ -1238,6 +1271,7 @@ export class EuParliamentService {
           paging,
           { compare: byDocumentId },
         );
+    if (keywords && response.data.length) notices.push(relevanceOrder);
     const items = response.data.map((raw) =>
       normalizeAdoptedTextRow(raw, paging.language, notices),
     );
@@ -1368,7 +1402,11 @@ export class EuParliamentService {
     const textNotice = (speeches: ReturnType<typeof normalizeSpeech>[]) => {
       const titles = speeches.filter(
         (speech) =>
-          !speech.title && speech.activity_type !== 'def/ep-activities/MEETING_NAME_CHAIR',
+          !speech.title &&
+          !hasActivityType(
+            speech.activity_type_values ?? speech.activity_type,
+            'MEETING_NAME_CHAIR',
+          ),
       ).length;
       const texts = speeches.filter((speech) => speech.document_ids.length && !speech.text).length;
       if (!text || (!titles && !texts)) return;
@@ -1448,10 +1486,7 @@ export class EuParliamentService {
           operation,
           paging,
         );
-    if (keywords)
-      notices.push(
-        'Keyword searches retain upstream relevance order; pages can repeat or omit records as ordering changes.',
-      );
+    if (keywords && response.data.length) notices.push(relevanceOrder);
     const items = response.data.map((raw) =>
       normalizeSpeech(raw, paging.language, notices, { text }),
     );
@@ -1461,7 +1496,7 @@ export class EuParliamentService {
         emptyNotice(
           paging.offset,
           'speeches',
-          `No speech records matched in term ${term}${input.term === undefined ? ' (the default)' : ''}. Term 9 ran 2019-07-02 to 2024-07-15 and term 10 began 2024-07-16; ${input.sitting_date === undefined ? 'pass term to search the other term' : 'pass the term containing sitting_date'}. Speech records do not cover every date of a term; euparl_list_reference topic coverage gives the dates they cover. Otherwise broaden sitting_date or remove person_id; call euparl_list_reference with topic activity_types.`,
+          `No speech records matched in term ${term}${input.term === undefined ? ' (the default)' : ''}.${keywordLanguage(keywords, paging.language)} Term 9 ran 2019-07-02 to 2024-07-15 and term 10 began 2024-07-16; ${input.sitting_date === undefined ? 'pass term to search the other term' : 'pass the term containing sitting_date'}. Speech records do not cover every date of a term; euparl_list_reference topic coverage gives the dates they cover. Otherwise broaden sitting_date or remove person_id; call euparl_list_reference with topic activity_types.`,
         ),
       );
     const paged = searchPage(items.length, paging, response.total, notices, narrowing);
@@ -1538,7 +1573,9 @@ export class EuParliamentService {
    * decision is the payload, so any classified failure, the operation deadline included, returns
    * it without breakdown and with a notice. An empty roster (204/404) is such a failure: a sitting
    * with recorded voters has members, and tallying against none would list every voter as
-   * unmatched. Caller cancellation and unclassified throws propagate.
+   * unmatched. The roster leaves out a member on their mandate's first day and members whose record
+   * lacks the term's MEMBER_PARLIAMENT membership, so voters it lacks are counted from their member
+   * records (`memberRecordPlacements`). Caller cancellation and unclassified throws propagate.
    */
   private async decisionBreakdown(
     voters: RecordedVoters | undefined,
@@ -1558,26 +1595,104 @@ export class EuParliamentService {
       );
       return;
     }
+    let roster: RawMep[] = [];
     try {
-      const roster = await this.roster({ 'mandate-date': mandate_date }, true, operation);
-      if (roster.length) {
-        const breakdown = { mandate_date, ...voterBreakdown(voters, roster) };
-        const unmatched = breakdown.unmatched_mep_ids.length;
-        if (unmatched) {
-          const them = unmatched === 1 ? 'it' : 'them';
-          notices.push(
-            `${plural(unmatched, 'recorded voter')} ${unmatched === 1 ? 'is' : 'are'} not on the ${mandate_date} roster, so no political_groups or countries row counts ${them}; unmatched_mep_ids lists ${them}. euparl_get_mep reads any member by ID.`,
-          );
-        }
-        return breakdown;
-      }
+      roster = await this.roster({ 'mandate-date': mandate_date }, true, operation);
     } catch (error) {
       if (operation.callerSignal.aborted || !(error instanceof McpError)) throw error;
     }
-    notices.push(
-      `breakdown is omitted: the ${mandate_date} roster could not be read, so the decision is returned without it. Repeat the same call to retry the breakdown.`,
+    if (!roster.length) {
+      notices.push(
+        `breakdown is omitted: the ${mandate_date} roster could not be read, so the decision is returned without it. Repeat the same call to retry the breakdown.`,
+      );
+      return;
+    }
+    const seated = voterBreakdown(voters, roster);
+    if (!seated.unmatched_mep_ids.length) return { mandate_date, ...seated };
+    const { placed, late } = await this.memberRecordPlacements(
+      seated.unmatched_mep_ids,
+      mandate_date,
+      operation,
     );
-    return;
+    const breakdown = { mandate_date, ...voterBreakdown(voters, roster, placed) };
+    const counted = breakdown.member_record_mep_ids.length;
+    if (counted)
+      notices.push(
+        `${plural(counted, 'recorded voter')} not on the ${mandate_date} roster (euparl_search_meps mandate_date ${mandate_date}) ${counted === 1 ? 'is' : 'are'} counted from their member ${counted === 1 ? 'record' : 'records'} and listed in member_record_mep_ids: under the group of the EU_POLITICAL_GROUP membership and the country of the MEMBER_PARLIAMENT membership including ${mandate_date}, or in a table's row without a value where the record publishes no single one.`,
+      );
+    const unmatched = breakdown.unmatched_mep_ids.length;
+    if (unmatched) {
+      const failed = unmatched - late;
+      const reason = !late
+        ? `their member or group ${unmatched === 1 ? 'record' : 'records'} could not be read`
+        : !failed
+          ? `the call's ${operationTimeoutMs / 1000}-second deadline left no time to read their records`
+          : `the records of ${failed} could not be read and the call's ${operationTimeoutMs / 1000}-second deadline left no time to read the other ${late}`;
+      notices.push(
+        `${plural(unmatched, 'recorded voter')} not on the ${mandate_date} roster ${unmatched === 1 ? 'is' : 'are'} counted in no political_groups or countries row: ${reason}; unmatched_mep_ids lists ${unmatched === 1 ? 'it' : 'them'}. Repeat the same call to retry; euparl_get_mep reads any member by ID.`,
+      );
+    }
+    return breakdown;
+  }
+
+  /**
+   * Places each of `ids`, voters the `date` roster lacks, from one read of its member record and one
+   * read of each distinct group record (for the label the roster publishes), interleaved so every
+   * voter read so far is complete. Each read is a single attempt inside the operation deadline; no
+   * read starts once the remaining deadline is under `recordReadReserveMs`, and the voters left
+   * count in `late`. A voter whose member or group record is unreadable stays unplaced.
+   */
+  private async memberRecordPlacements(ids: readonly string[], date: string, operation: Operation) {
+    const placed = new Map<string, VoterPlacement>();
+    // Group organization → published label; undefined once its single read failed.
+    const labels = new Map<string, string | undefined>();
+    const hasTime = () => operation.deadlineAt - this.client.now() >= recordReadReserveMs;
+    for (const [index, id] of ids.entries()) {
+      const late = ids.length - index;
+      if (!hasTime()) return { placed, late };
+      const record = await this.bestEffortDetail('person', id, mepSchema, operation);
+      if (record === undefined) continue;
+      const { group, represents } = memberRecordAffiliation(record, date);
+      if (group !== undefined && !labels.has(group)) {
+        if (!hasTime()) return { placed, late };
+        const body = await this.bestEffortDetail('organization', group, bodySchema, operation);
+        labels.set(group, typeof body?.label === 'string' ? body.label : undefined);
+      }
+      const political_group = group === undefined ? undefined : labels.get(group);
+      if (group !== undefined && political_group === undefined) continue;
+      placed.set(id, {
+        political_group,
+        country: represents === undefined ? undefined : representedCountry(represents),
+      });
+    }
+    return { placed, late: 0 };
+  }
+
+  /**
+   * One attempt at the `/meps/{id}` or `/corporate-bodies/{id}` record `reference` names, inside
+   * the operation deadline. A miss, any classified failure, a malformed reference or record, or a
+   * record of another identity gives undefined. Caller cancellation and unclassified throws
+   * propagate.
+   */
+  private async bestEffortDetail<T extends { id: string }>(
+    noun: 'person' | 'organization',
+    reference: string,
+    schema: z.ZodType<T>,
+    operation: Operation,
+  ): Promise<T | undefined> {
+    try {
+      const id = canonicalId(reference, noun);
+      const route = noun === 'person' ? 'meps' : 'corporate-bodies';
+      const response = await this.client.get(`${route}/${id}`, {}, schema, operation, {
+        attempts: 1,
+      });
+      const [record] = response.data;
+      if (response.data.length === 1 && record !== undefined && canonicalId(record.id, noun) === id)
+        return record;
+    } catch (error) {
+      if (operation.callerSignal.aborted || !(error instanceof McpError)) throw error;
+    }
+    return undefined;
   }
 
   private utcToday(): string {
@@ -1696,9 +1811,17 @@ export class EuParliamentService {
       );
     const groupNotice = politicalGroupNotice(input.political_group, political_group, groupRoster);
     if (groupNotice !== undefined) notices.push(groupNotice);
+    // Current and dated rosters list a member from the day after their mandate starts, and only
+    // through the MEMBER_PARLIAMENT membership their record publishes for the date.
     if (unmatched.length)
       notices.push(
-        `${plural(unmatched.length, 'requested mep_id')} matched no row of the selected roster after the other filters; unmatched_mep_ids lists ${unmatched.length === 1 ? 'it' : 'them'}. A term roster holds only that term's members and a mandate_date roster only members seated that day; euparl_get_mep reads any member by ID.`,
+        `${plural(unmatched.length, 'requested mep_id')} matched no row of the selected roster after the other filters; unmatched_mep_ids lists ${unmatched.length === 1 ? 'it' : 'them'}. ${
+          input.term !== undefined
+            ? "A term roster holds only that term's members; euparl_get_mep reads any member by ID."
+            : mandate_date !== undefined
+              ? `A mandate_date roster leaves out a member on the first day of their mandate and members whose record publishes no MEMBER_PARLIAMENT membership for the date, as well as members not seated then; euparl_get_mep with section memberships and active_on ${mandate_date} reads a member's memberships on that date.`
+              : `The current roster leaves out a member on the first day of their mandate and members whose record publishes no MEMBER_PARLIAMENT membership for today, as well as members not seated today; euparl_get_mep with section memberships and active_on ${today} reads a member's memberships on that date.`
+        }`,
       );
     return result(
       {
@@ -1788,14 +1911,18 @@ export class EuParliamentService {
       ...field('place_of_birth', raw.placeOfBirth),
     };
     const memberships = (raw.hasMembership ?? [])
-      .map((membership) => ({
-        id: membership.id,
-        ...field('organization_id', membership.organization),
-        ...field('classification', membership.membershipClassification),
-        ...field('role', membership.role),
-        ...field('start_date', membership.memberDuring?.startDate),
-        ...field('end_date', membership.memberDuring?.endDate),
-      }))
+      .map((membership) => {
+        const represents = references(membership.represents);
+        return {
+          id: membership.id,
+          ...field('organization_id', membership.organization),
+          ...field('classification', membership.membershipClassification),
+          ...field('role', membership.role),
+          ...field('start_date', membership.memberDuring?.startDate),
+          ...field('end_date', membership.memberDuring?.endDate),
+          ...field('represents', represents.length ? represents : undefined),
+        };
+      })
       // Latest start first, undated last, then id and the whole record: one order on every read.
       .sort(
         (a, b) =>
@@ -1831,10 +1958,7 @@ export class EuParliamentService {
     const selected = memberships.filter(
       (row) =>
         (classification === undefined || codeOf(row.classification) === classification) &&
-        (active_on === undefined ||
-          (row.start_date !== undefined &&
-            row.start_date <= active_on &&
-            (row.end_date === undefined || active_on <= row.end_date))),
+        (active_on === undefined || intervalIncludes(row.start_date, row.end_date, active_on)),
     );
     if (!selected.length && memberships.length) {
       const unclassified = memberships.length - carried.reduce((sum, [, count]) => sum + count, 0);
@@ -2043,6 +2167,13 @@ export class EuParliamentService {
             parameter: 'decision_id',
             hint: 'Call euparl_get_plenary_votes with mode decisions and the same sitting_id for decision_id values.',
           });
+    // Like a vote item, a decision names its sitting: a mismatch could only fail decision_not_found.
+    const decisionDate = decision_id?.match(/^MTG-PL-(\d{4}-\d{2}-\d{2})-/)?.[1];
+    if (decisionDate !== undefined && decisionDate !== sittingDate)
+      invalidFilter(
+        `decision_id ${JSON.stringify(input.decision_id)} belongs to the ${decisionDate} sitting, not to sitting_id ${JSON.stringify(input.sitting_id)}; both must name the same sitting.`,
+        `Retry with sitting_id ${decisionDate}, the date in decision_id.`,
+      );
     if (mode === 'voters') {
       if (!input.position)
         invalidMode(
@@ -2151,9 +2282,12 @@ export class EuParliamentService {
     if (input.resolve_names) {
       const rosterTerm = input.roster_term;
       if (rosterTerm === undefined) invalidMode('resolve_names requires roster_term.');
-      const roster = await this.roster({ 'parliamentary-term': rosterTerm }, false, operation);
-      const names = new Map(roster.map((row) => [canonicalId(row.id, 'person'), row.label]));
-      voters = voters.map((voter) => ({ ...voter, ...field('name', names.get(voter.mep_id)) }));
+      // The roster only supplies names, so a position that names no voter reads none.
+      if (voters.length) {
+        const roster = await this.roster({ 'parliamentary-term': rosterTerm }, false, operation);
+        const names = new Map(roster.map((row) => [canonicalId(row.id, 'person'), row.label]));
+        voters = voters.map((voter) => ({ ...voter, ...field('name', names.get(voter.mep_id)) }));
+      }
       const resolved = voters.filter((voter) => voter.name !== undefined).length;
       resolution = {
         scope: 'parliamentary_term',
@@ -2167,7 +2301,7 @@ export class EuParliamentService {
       );
       if (resolution.unresolved) {
         notices.push(
-          `Some voter identities are unresolved. roster_term must be the term containing the sitting date ${sittingDate}; if it is not, retry with that term. For voters still without a name, call euparl_search_meps once with mep_ids set to their mep_ids, mandate_date ${sittingDate} and limit at least their count: it returns each name with the country and political group published that day. An ID it lists in unmatched_mep_ids was not seated that day; read it with euparl_get_mep.`,
+          `Some voter identities are unresolved. roster_term must be the term containing the sitting date ${sittingDate}; if it is not, retry with that term. For voters still without a name, call euparl_search_meps once with mep_ids set to their mep_ids, mandate_date ${sittingDate} and limit at least their count: it returns each name with the country and political group published that day. That roster leaves out a member on the first day of their mandate and members whose record publishes no MEMBER_PARLIAMENT membership for the date, as well as members not seated then; read an ID it lists in unmatched_mep_ids with euparl_get_mep, section memberships and active_on ${sittingDate}.`,
         );
       }
     }

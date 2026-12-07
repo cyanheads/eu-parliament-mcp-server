@@ -263,6 +263,7 @@ describe('euparl_get_mep contract', () => {
         organization_id: 'org/ep-10',
         role: 'def/ep-roles/MEMBER_PARLIAMENT',
         start_date: '2024-07-16',
+        represents: ['http://publications.europa.eu/resource/authority/country/FRA'],
       },
     ]);
     expect(first).toMatchObject({
@@ -832,5 +833,186 @@ describe('euparl_get_mep membership classification, date and order', () => {
       }),
     );
     expect(organizationsOf(data)).toEqual(['org/7890']);
+  });
+});
+
+describe('euparl_get_mep represented country', () => {
+  const country = (code: string) =>
+    `http://publications.europa.eu/resource/authority/country/${code}`;
+  const interval = (startDate: string, endDate?: string) => ({
+    id: `time-period/${startDate}`,
+    type: 'PeriodOfTime',
+    startDate,
+    ...(endDate !== undefined && { endDate }),
+  });
+  /** The six term-9 and term-10 memberships of meps/204419, in published order, captured 2026-12-07. */
+  const gozi = {
+    id: 'person/204419',
+    type: 'Person',
+    identifier: '204419',
+    label: 'Sandro GOZI',
+    citizenship: country('ITA'),
+    hasMembership: [
+      {
+        id: 'membership/204419-m-16703',
+        type: 'Membership',
+        represents: [country('FRA')],
+        memberDuring: interval('2020-02-01', '2024-07-15'),
+        organization: 'org/ep-9',
+        role: 'def/ep-roles/MEMBER_PARLIAMENT',
+      },
+      {
+        id: 'membership/204419-m-16984',
+        type: 'Membership',
+        represents: [country('FRA')],
+        memberDuring: interval('2024-07-16'),
+        organization: 'org/ep-10',
+        role: 'def/ep-roles/MEMBER_PARLIAMENT',
+      },
+      {
+        id: 'membership/204419-f-169754',
+        type: 'Membership',
+        memberDuring: interval('2024-07-16'),
+        organization: 'org/ep-10',
+        role: 'def/ep-roles/MEMBER',
+        membershipClassification: 'def/ep-entities/EU_INSTITUTION',
+      },
+      {
+        id: 'membership/204419-f-172010',
+        type: 'Membership',
+        memberDuring: interval('2024-07-16'),
+        organization: 'org/7035',
+        role: 'def/ep-roles/MEMBER',
+        membershipClassification: 'def/ep-entities/EU_POLITICAL_GROUP',
+      },
+      {
+        id: 'membership/204419-f-160923',
+        type: 'Membership',
+        memberDuring: interval('2020-02-04', '2024-07-15'),
+        organization: 'org/5704',
+        role: 'def/ep-roles/MEMBER',
+        membershipClassification: 'def/ep-entities/EU_POLITICAL_GROUP',
+      },
+      {
+        id: 'membership/204419-f-160882',
+        type: 'Membership',
+        memberDuring: interval('2020-02-01', '2024-07-15'),
+        organization: 'org/ep-9',
+        role: 'def/ep-roles/MEMBER',
+        membershipClassification: 'def/ep-entities/EU_INSTITUTION',
+      },
+    ],
+  };
+  const membershipRows = z.array(
+    z.object({ id: z.string(), represents: z.array(z.string()).optional() }).passthrough(),
+  );
+  const representsById = (data: Record<string, unknown>) =>
+    Object.fromEntries(
+      membershipRows.parse(data.memberships).map((row) => [row.id, row.represents]),
+    );
+
+  it('carries the published represents on MEMBER_PARLIAMENT rows only, beside citizenship, on both surfaces', async () => {
+    const fetcher = installToolHttp(() => envelopeResponse([gozi]));
+    const result = await runToolContract(getMepTool, { mep_id: '204419', section: 'memberships' });
+    const data = expectSuccessTwin(result);
+    expect(data.citizenship).toBe(country('ITA'));
+    expect(representsById(data)).toEqual({
+      'membership/204419-f-169754': undefined,
+      'membership/204419-f-172010': undefined,
+      'membership/204419-m-16984': [country('FRA')],
+      'membership/204419-f-160923': undefined,
+      'membership/204419-f-160882': undefined,
+      'membership/204419-m-16703': [country('FRA')],
+    });
+    for (const row of membershipRows.parse(data.memberships))
+      if (row.represents === undefined) expect(row).not.toHaveProperty('represents');
+    expect(contractText(result)).toContain('result.memberships[2].represents[0]: ');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the overview, the filters, the row order and the request count unchanged', async () => {
+    const fetcher = installToolHttp(() => envelopeResponse([gozi]));
+    const overview = expectSuccessTwin(await runToolContract(getMepTool, { mep_id: '204419' }));
+    expect(overview).toMatchObject({ membership_count: 6, citizenship: country('ITA') });
+    expect(overview.membership_classifications).toEqual([
+      { classification: 'EU_INSTITUTION', count: 2 },
+      { classification: 'EU_POLITICAL_GROUP', count: 2 },
+    ]);
+    expect(JSON.stringify(overview)).not.toContain('represents');
+    const active = expectSuccessTwin(
+      await runToolContract(getMepTool, {
+        mep_id: '204419',
+        section: 'memberships',
+        active_on: '2025-01-21',
+      }),
+    );
+    expect(organizationsOf(active)).toEqual(['org/ep-10', 'org/7035', 'org/ep-10']);
+    expect(representsById(active)['membership/204419-m-16984']).toEqual([country('FRA')]);
+    const groups = expectSuccessTwin(
+      await runToolContract(getMepTool, {
+        mep_id: '204419',
+        section: 'memberships',
+        classification: 'EU_POLITICAL_GROUP',
+      }),
+    );
+    expect(JSON.stringify(groups.memberships)).not.toContain('represents');
+    expect(fetcher).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([
+    ['a compacted string', country('FRA')],
+    ['an embedded { id }', { id: country('FRA') }],
+  ])('returns a represents published as %s as a one-element array', async (_shape, represents) => {
+    installToolHttp(() =>
+      envelopeResponse([{ ...gozi, hasMembership: [{ ...gozi.hasMembership[1], represents }] }]),
+    );
+    const data = expectSuccessTwin(
+      await runToolContract(getMepTool, { mep_id: '204419', section: 'memberships' }),
+    );
+    expect(representsById(data)).toEqual({ 'membership/204419-m-16984': [country('FRA')] });
+  });
+
+  it('omits represents for a term whose record publishes no MEMBER_PARLIAMENT row, never inferring it', async () => {
+    // meps/197445 holds term-9 MEMBER_PARLIAMENT (DEU) but only EU_INSTITUTION and group rows for term 10.
+    installToolHttp(() =>
+      envelopeResponse([
+        {
+          id: 'person/197445',
+          citizenship: country('DEU'),
+          hasMembership: [
+            {
+              id: 'membership/197445-m-15982',
+              represents: [country('DEU')],
+              memberDuring: interval('2019-07-02', '2024-07-15'),
+              organization: 'org/ep-9',
+              role: 'def/ep-roles/MEMBER_PARLIAMENT',
+            },
+            {
+              id: 'membership/197445-f-169892',
+              memberDuring: interval('2024-07-16'),
+              organization: 'org/ep-10',
+              role: 'def/ep-roles/MEMBER',
+              membershipClassification: 'def/ep-entities/EU_INSTITUTION',
+            },
+            {
+              id: 'membership/197445-f-172025',
+              memberDuring: interval('2024-07-16'),
+              organization: 'org/7035',
+              role: 'def/ep-roles/MEMBER',
+              membershipClassification: 'def/ep-entities/EU_POLITICAL_GROUP',
+            },
+          ],
+        },
+      ]),
+    );
+    const data = expectSuccessTwin(
+      await runToolContract(getMepTool, {
+        mep_id: '197445',
+        section: 'memberships',
+        active_on: '2025-01-21',
+      }),
+    );
+    expect(organizationsOf(data)).toEqual(['org/ep-10', 'org/7035']);
+    expect(JSON.stringify(data.memberships)).not.toContain('represents');
   });
 });

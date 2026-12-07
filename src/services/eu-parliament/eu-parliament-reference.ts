@@ -92,41 +92,62 @@ const politicalGroups: readonly {
 /**
  * ISO alpha-2 codes and English names for the accepted countries, verified against
  * https://www.destatis.de/Europa/EN/Country/Country-Codes.html. Remaining spellings are query
- * aliases. Parliament's historical roster accepts GB where its OpenAPI lists UK.
+ * aliases. Parliament's historical roster accepts GB where its OpenAPI lists UK. `authority` is
+ * the code of the EU Publications Office country authority URI a MEMBER_PARLIAMENT membership
+ * publishes under `represents`, each concept's ISO_3166_1_ALPHA_2 notation verified 2026-12-07 at
+ * http://publications.europa.eu/resource/authority/country/{authority}.
  */
-const countries: readonly (readonly [code: string, name: string, ...aliases: string[]])[] = [
-  ['BE', 'Belgium'],
-  ['BG', 'Bulgaria'],
-  ['CZ', 'Czechia', 'Czech Republic'],
-  ['DK', 'Denmark'],
-  ['DE', 'Germany'],
-  ['EE', 'Estonia'],
-  ['IE', 'Ireland'],
-  ['GR', 'Greece'],
-  ['ES', 'Spain'],
-  ['FR', 'France'],
-  ['HR', 'Croatia'],
-  ['IT', 'Italy'],
-  ['CY', 'Cyprus'],
-  ['LV', 'Latvia'],
-  ['LT', 'Lithuania'],
-  ['LU', 'Luxembourg'],
-  ['HU', 'Hungary'],
-  ['MT', 'Malta'],
-  ['NL', 'Netherlands', 'Holland'],
-  ['AT', 'Austria'],
-  ['PL', 'Poland'],
-  ['PT', 'Portugal'],
-  ['RO', 'Romania'],
-  ['SI', 'Slovenia'],
-  ['SK', 'Slovakia'],
-  ['FI', 'Finland'],
-  ['SE', 'Sweden'],
-  ['GB', 'United Kingdom', 'Great Britain', 'UK'],
+const countries: readonly (readonly [
+  code: string,
+  authority: string,
+  name: string,
+  ...aliases: string[],
+])[] = [
+  ['BE', 'BEL', 'Belgium'],
+  ['BG', 'BGR', 'Bulgaria'],
+  ['CZ', 'CZE', 'Czechia', 'Czech Republic'],
+  ['DK', 'DNK', 'Denmark'],
+  ['DE', 'DEU', 'Germany'],
+  ['EE', 'EST', 'Estonia'],
+  ['IE', 'IRL', 'Ireland'],
+  ['GR', 'GRC', 'Greece'],
+  ['ES', 'ESP', 'Spain'],
+  ['FR', 'FRA', 'France'],
+  ['HR', 'HRV', 'Croatia'],
+  ['IT', 'ITA', 'Italy'],
+  ['CY', 'CYP', 'Cyprus'],
+  ['LV', 'LVA', 'Latvia'],
+  ['LT', 'LTU', 'Lithuania'],
+  ['LU', 'LUX', 'Luxembourg'],
+  ['HU', 'HUN', 'Hungary'],
+  ['MT', 'MLT', 'Malta'],
+  ['NL', 'NLD', 'Netherlands', 'Holland'],
+  ['AT', 'AUT', 'Austria'],
+  ['PL', 'POL', 'Poland'],
+  ['PT', 'PRT', 'Portugal'],
+  ['RO', 'ROU', 'Romania'],
+  ['SI', 'SVN', 'Slovenia'],
+  ['SK', 'SVK', 'Slovakia'],
+  ['FI', 'FIN', 'Finland'],
+  ['SE', 'SWE', 'Sweden'],
+  ['GB', 'GBR', 'United Kingdom', 'Great Britain', 'UK'],
 ];
 const countryAliases = new Map(
-  countries.flatMap(([code, ...names]) => names.map((name) => [name.toUpperCase(), code] as const)),
+  countries.flatMap(([code, , ...names]) =>
+    names.map((name) => [name.toUpperCase(), code] as const),
+  ),
 );
+const countryAuthority = 'http://publications.europa.eu/resource/authority/country/';
+const authorityCountries = new Map(countries.map(([code, authority]) => [authority, code]));
+/**
+ * The alpha-2 code of a country authority URI a membership publishes under `represents`, or
+ * undefined for a URI outside the table.
+ */
+export function representedCountry(uri: string): string | undefined {
+  return uri.startsWith(countryAuthority)
+    ? authorityCountries.get(uri.slice(countryAuthority.length))
+    : undefined;
+}
 /** Canonical input codes from the public OpenAPI and Parliament's published rosters and groups. */
 const codes = {
   language: languageCodes,
@@ -501,7 +522,7 @@ export function referenceEntries(
       );
     case 'mep_filters':
       return [
-        ...countries.map(([code, name, ...aliases]) => ({
+        ...countries.map(([code, , name, ...aliases]) => ({
           code,
           description: `country; ISO alpha-2 or ${listed([name, ...aliases])}, any case.${code === 'GB' ? ' UK→GB; Parliament publishes and matches GB on historical rosters only.' : ''}`,
         })),
@@ -579,11 +600,11 @@ export function referenceEntries(
         {
           code: 'meps',
           description:
-            "Omit term and mandate_date for members in office today; term selects that published term roster; mandate_date YYYY-MM-DD, not after today (UTC) and exclusive with term, selects members seated that day with country and group as published then. A term's first sitting day can return an incomplete roster or an upstream error; use the following day. Names filter locally over the complete roster.",
+            "Omit term and mandate_date for members in office today; term selects that published term roster; mandate_date YYYY-MM-DD, not after today (UTC) and exclusive with term, selects that day's roster with country and group as published then. The current and mandate_date rosters leave out a member on the first day of their mandate and members whose record publishes no MEMBER_PARLIAMENT membership for the date; euparl_get_mep with section memberships and active_on reads their memberships. A term's first sitting day can return an incomplete roster or an upstream error; use the following day. Names filter locally over the complete roster.",
         },
         {
           code: 'votes',
-          description: `Discover sittings, list the agenda items or vote items of a sitting or page its compact decisions, read a rich decision, then page recorded or intended positions. Sittings data starts in ${firstSittingYear}; earlier years return no sittings. Agenda items come from Parliament's published agenda, available from the 2024-12-16 sitting on and for the weeks of 2023-07-10 and 2024-04-22; other earlier sittings, upcoming sittings whose agenda is not yet published, and dates with no sitting all return none. Agendas change until the sitting and a moved item changes ID; their procedure_ids and document_ids lead to procedure and document detail, while agenda item IDs are not vote_item_id values. Vote items carry titles, report documents and procedures from ${firstSittingYear}; through 2023 their titles are published in French (some also in a combined mul text) and they publish no decision links, so decision_count is absent and vote_item_id selects none of their decisions. Decision records start with the ${firstDecisionSitting} sitting: earlier sittings list but return no decisions, and not every later sitting has them. Names require explicit roster_term and reflect that published roster, never historical affiliation. A rich decision with breakdown adds its recorded voters tallied by the group and country the roster for the sitting date publishes; decisions that do not publish all three recorded voter arrays (hand votes) or whose arrays name no person (early-2019 roll calls) get none.`,
+          description: `Discover sittings, list the agenda items or vote items of a sitting or page its compact decisions, read a rich decision, then page recorded or intended positions. Sittings data starts in ${firstSittingYear}; earlier years return no sittings. Agenda items come from Parliament's published agenda, available from the 2024-12-16 sitting on and for the weeks of 2023-07-10 and 2024-04-22; other earlier sittings, upcoming sittings whose agenda is not yet published, and dates with no sitting all return none. Agendas change until the sitting and a moved item changes ID; their procedure_ids and document_ids lead to procedure and document detail, while agenda item IDs are not vote_item_id values. Vote items carry titles, report documents and procedures from ${firstSittingYear}; through 2023 their titles are published in French (some also in a combined mul text) and they publish no decision links, so decision_count is absent and vote_item_id selects none of their decisions. Decision records start with the ${firstDecisionSitting} sitting: earlier sittings list but return no decisions, and not every later sitting has them. Names require explicit roster_term and reflect that published roster, never historical affiliation. A rich decision with breakdown adds its recorded voters tallied by the group and country the roster for the sitting date publishes, counting the voters that roster leaves out from their member records; decisions that do not publish all three recorded voter arrays (hand votes) or whose arrays name no person (early-2019 roll calls) get none.`,
         },
         {
           code: 'paging',
