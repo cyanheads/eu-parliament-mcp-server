@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-12-07
+
+Vote breakdowns count voters the sitting roster omits, MEP memberships carry the represented country, and procedures with multi-type activity records answer.
+
 ## [0.3.0](changelog/0.3.x/0.3.0.md) — 2026-12-03 · ⚠️ Breaking
 
 Find scheduled plenary agenda points by procedure and narrow speech and MEP declaration searches.
