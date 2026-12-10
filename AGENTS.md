@@ -50,7 +50,7 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 `src/services/eu-parliament/eu-parliament-service.ts` owns domain operations. The client validates fixed-origin JSON-LD responses before normalization. Tests inject fetch at that network boundary; production initializes the service in `src/index.ts`.
 
-Every upstream headers/body read shares the remaining 40-second operation deadline. GET retries allow three attempts; best-effort document-family enrichment and the breakdown's member and group record reads use one attempt, and no member or group record read starts with under 2 seconds of the deadline left. There is no separate per-attempt timeout.
+Every upstream headers/body read shares the remaining 40-second operation deadline. GET retries allow three attempts; best-effort document-family enrichment and the breakdown's member and group record reads use one attempt, and no member or group record read starts with under 2 seconds of the deadline left. Completed member affiliation intervals and group labels can serve later breakdowns. Evaluate membership on the requested sitting date even after a cache hit. There is no separate per-attempt timeout.
 
 ### Server identity and configuration
 
@@ -65,7 +65,7 @@ Usage reports require `MCP_USAGE_REPORTING=true` and respect `DO_NOT_TRACK`. The
 ### Domain invariants
 
 - Only adopted texts and speeches accept keyword search, and MEP declarations a title search. Speech search accepts terms 9 and 10, defaulting to 10; document and question detail returns metadata and file references, not extracted bodies. Speech text comes only from `include_text`, in the requested language with no fallback.
-- Page whole items with `page.next_offset`; local collections require the returned `snapshot` above offset zero, except `process_type` procedure listings, where it is optional. Restart at zero without a snapshot after `snapshot_changed`.
+- Speech and adopted-text keywords default to relevance. `order: 'sorted'` uses aligned 100-row upstream pages within the search window. Page whole items with `page.next_offset`; local collections require the returned `snapshot` above offset zero, except `process_type` procedure listings, where it is optional. Restart at zero without a snapshot after `snapshot_changed`.
 - Parliament serves each `/procedures` list request from one of two orderings, so upstream offsets repeat and skip rows; a `process_type` set is acquired whole in one request and sorted by `procedure_id`.
 - Current, explicit-term, and `mandate_date` rosters are acquired completely before filtering names. Voter name resolution needs `roster_term` and never supplies historical affiliations.
 - Preserve missing fields, language provenance, recorded versus intended voters, and absent versus published-empty voter arrays. Voter entries that name no person (`person/` with no identifier, on some 2019 decisions) are left out of `voters`, `voter_counts` and `mep_position` with a notice; the published tallies stay.

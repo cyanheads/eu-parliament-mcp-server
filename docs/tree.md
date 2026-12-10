@@ -1,6 +1,6 @@
 # eu-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 12:19:59
+Generated on: 2026-12-10 14:01:00
 
 ```text
 eu-parliament-mcp-server/
@@ -163,6 +163,7 @@ eu-parliament-mcp-server/
 │   │           └── eu-parliament-tool.ts
 │   ├── services/
 │   │   └── eu-parliament/
+│   │       ├── breakdown-cache.ts
 │   │       ├── eu-parliament-client.ts
 │   │       ├── eu-parliament-normalization.ts
 │   │       ├── eu-parliament-reference.ts
@@ -185,6 +186,7 @@ eu-parliament-mcp-server/
 │   │   └── clean-mcpb.test.ts
 │   ├── services/
 │   │   └── eu-parliament/
+│   │       ├── breakdown-cache.test.ts
 │   │       ├── eu-parliament-client.test.ts
 │   │       ├── eu-parliament-normalization.test.ts
 │   │       ├── eu-parliament-reference.test.ts
