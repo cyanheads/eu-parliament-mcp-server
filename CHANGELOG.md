@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.2](changelog/0.3.x/0.3.2.md) — 2026-12-10
+
+Use sorted keyword walks to collect speeches and adopted texts, and compare national delegations within political groups on recorded votes.
+
 ## [0.3.1](changelog/0.3.x/0.3.1.md) — 2026-12-07
 
 Vote breakdowns count voters the sitting roster omits, MEP memberships carry the represented country, and procedures with multi-type activity records answer.
