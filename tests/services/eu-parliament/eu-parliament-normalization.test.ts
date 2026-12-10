@@ -990,6 +990,7 @@ describe('Parliament normalization', () => {
   it('normalizes non-ASCII name tokens without dropping word boundaries', () => {
     expect(normalizeName('Élodie DEMO')).toBe('elodie demo');
     expect(normalizeName('Alex-Example')).toBe('alex example');
+    expect(normalizeName('ŁØ ĐÐ ẞß ÆŒ ÞıĦ Δήμητρα')).toBe('lo dd ssss aeoe thih δημητρα');
   });
 });
 

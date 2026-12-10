@@ -25,7 +25,7 @@ export const searchMepsTool = tool('euparl_search_meps', {
   input: z
     .object({
       name_contains: optionalString().describe(
-        'Every token must match, over the whole roster; case, diacritics and punctuation normalized, no fuzzy scoring. Needs a letter or digit.',
+        'Each token must match over the whole roster, with no fuzzy scoring. Ignores case, diacritics and punctuation; accepts ASCII spellings such as Brylka. Needs a letter or digit.',
       ),
       mep_ids: z
         .array(

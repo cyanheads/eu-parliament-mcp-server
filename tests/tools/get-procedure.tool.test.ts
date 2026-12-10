@@ -143,6 +143,88 @@ const snapshotOf = (data: Record<string, unknown>) =>
 afterEach(() => vi.useRealTimers());
 
 describe('euparl_get_procedure contract', () => {
+  it('reports the last dated event in the overview regardless of the events page', async () => {
+    const publication = {
+      id: 'eli/dl/event/2021-0106-PUB-2024-07-12',
+      activity_date: '2024-07-12',
+      had_activity_type: 'def/ep-activities/PUBLICATION_OFFICIAL_JOURNAL',
+    };
+    const fetcher = installToolHttp(() =>
+      envelopeResponse([
+        {
+          ...procedure,
+          current_stage: 'http://publications.europa.eu/resource/authority/procedure-phase/RDG1',
+          consists_of: [
+            publication,
+            { id: 'eli/dl/event/SIGN', activity_date: '2024-06-13' },
+            { id: 'eli/dl/event/UNDATED' },
+          ],
+        },
+      ]),
+    );
+    const procedure_id = procedure.process_id;
+    const first = expectSuccessTwin(
+      await runToolContract(getProcedureTool, { procedure_id, section: 'events', limit: 1 }),
+    );
+    expect(first.events).toEqual([
+      { id: 'SIGN', date: '2024-06-13', document_ids: [], sitting_ids: [] },
+    ]);
+    expect(first).not.toHaveProperty('latest_event');
+    const overview = expectSuccessTwin(await runToolContract(getProcedureTool, { procedure_id }));
+    expect(overview).toMatchObject({
+      stage: 'http://publications.europa.eu/resource/authority/procedure-phase/RDG1',
+      latest_event: {
+        id: '2021-0106-PUB-2024-07-12',
+        date: '2024-07-12',
+        activity_type: 'def/ep-activities/PUBLICATION_OFFICIAL_JOURNAL',
+      },
+    });
+    expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([false, true])('breaks date ties in event order (reverse: %s)', async (reverse) => {
+    const date = '2025-01-02';
+    const vote = 'def/ep-activities/PLENARY_VOTE';
+    const activity = 'def/ep-activities/PLENARY_ACTIVITY';
+    const events = [
+      { id: 'eli/dl/event/EV-A', activity_date: date },
+      { id: 'eli/dl/event/EV-B', activity_date: date, had_activity_type: vote },
+      {
+        id: 'eli/dl/event/EV-B',
+        'eli-dl:activity_date': { '@value': '2025-01-02T00:00:00+02:00' },
+        had_activity_type: reverse ? [activity, vote] : [vote, activity],
+      },
+      { id: 'eli/dl/event/ZZZ' },
+    ];
+    const fetcher = installToolHttp(() =>
+      envelopeResponse([{ ...procedure, consists_of: reorder(events, reverse) }]),
+    );
+    const data = expectSuccessTwin(
+      await runToolContract(getProcedureTool, { procedure_id: procedure.process_id }),
+    );
+    expect(data.latest_event).toEqual({
+      id: 'EV-B',
+      date,
+      activity_type_values: [activity, vote],
+    });
+    expect(fetcher).toHaveBeenCalledOnce();
+  });
+
+  it('omits the latest event without a published date and keeps a dated event without type', async () => {
+    const id = 'eli/dl/event/EV-X';
+    const get = (activity_date?: string) => {
+      installToolHttp(() =>
+        envelopeResponse([{ ...procedure, consists_of: [{ id, activity_date }] }]),
+      );
+      return runToolContract(getProcedureTool, { procedure_id: procedure.process_id });
+    };
+    expect(expectSuccessTwin(await get())).not.toHaveProperty('latest_event');
+    expect(expectSuccessTwin(await get('2025-01-02')).latest_event).toEqual({
+      id: 'EV-X',
+      date: '2025-01-02',
+    });
+  });
+
   it('routes a vote-results event id to vote_item_id and older sittings to decision labels', () => {
     const event = z
       .object({

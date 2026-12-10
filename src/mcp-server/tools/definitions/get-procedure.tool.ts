@@ -89,7 +89,7 @@ const sectionSchema = z
 export const getProcedureTool = tool('euparl_get_procedure', {
   title: 'Read a parliamentary procedure',
   description:
-    'Read a procedure: title, stage, events, participants, linked documents and scheduled plenary agenda points. Default section overview returns scalar fields and section counts; events, participants, documents and agenda_items page one collection. Continue with page.next_offset and snapshot; after snapshot_changed, restart at offset 0 without it. Participation groups stay historical. Missing detail returns found false; euparl_list_procedures discovers references. euparl_search_documents mode get reads linked documents; files are linked, not parsed.',
+    'Read a procedure: title, stage, events, participants, linked documents and scheduled plenary agenda points. Default section overview returns identity, stage reached, latest dated event and section counts; events, participants, documents and agenda_items page one collection. Continue with page.next_offset and snapshot; after snapshot_changed, restart at offset 0 without it. Participation groups stay historical. Missing detail returns found false; euparl_list_procedures discovers references. euparl_search_documents mode get reads linked documents; files are linked, not parsed.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
@@ -105,7 +105,7 @@ export const getProcedureTool = tool('euparl_get_procedure', {
       section: sectionSchema
         .default('overview')
         .describe(
-          'Default overview returns scalars and counts; a collection section pages its items.',
+          'Default overview includes the latest dated event and counts; a collection section pages its items.',
         ),
       ...pagingInputFields('procedure_sections'),
       snapshot: optionalString().describe('Returned collection snapshot; required above offset 0.'),
@@ -118,9 +118,24 @@ export const getProcedureTool = tool('euparl_get_procedure', {
       reference: z.string().optional().describe('Exact published procedure reference.'),
       title: localizedTextSchema.optional().describe('Published procedure title.'),
       process_type: z.string().optional().describe('Published procedure type.'),
-      stage: z.string().optional().describe('Published current procedure stage.'),
+      stage: z
+        .string()
+        .optional()
+        .describe('Published stage reached, which can persist after publication.'),
       source_url: z.string().describe('Public procedure source URL.'),
       section: sectionSchema,
+      latest_event: z
+        .object({
+          id: z.string().describe('Canonical procedure event ID.'),
+          date: z.string().describe('Published activity date.'),
+          activity_type: z.string().optional().describe('Published activity type code or URI.'),
+          activity_type_values: activityTypeValuesSchema,
+        })
+        .strict()
+        .optional()
+        .describe(
+          'Overview only, when an event has a date. Same-day ties use event order, which does not establish within-day chronology.',
+        ),
       available_sections: z
         .array(
           z

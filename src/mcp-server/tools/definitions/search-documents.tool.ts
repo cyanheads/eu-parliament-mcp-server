@@ -55,6 +55,18 @@ const versionIds = (scope: string, relation: string) =>
     .describe(`${scope}: ${relation}; absent when unpublished; read with mode get.`);
 const rowScope = 'Declaration rows only';
 const detailScope = 'Declaration detail only, from the declaration record';
+const corrigendaSchema = z
+  .array(
+    z
+      .object({
+        document_id: z.string().describe('Corrigendum work ID for mode get.'),
+        date: z.string().optional().describe('Published corrigendum date.'),
+      })
+      .strict()
+      .describe('Published corrigendum.'),
+  )
+  .optional()
+  .describe('Corrigenda published for this adopted text, when available.');
 
 const documentSummarySchema = z
   .object({
@@ -69,6 +81,7 @@ const documentSummarySchema = z
         'Adopted-text and declaration rows only: title in the requested language, the only one a list returns; absent when the row has none (the notice counts them; mode get reads other languages).',
       ),
     date: z.string().optional().describe('Adopted-text and declaration rows only: published date.'),
+    corrigenda: corrigendaSchema,
     procedure_ids: z
       .array(z.string().describe('Procedure ID.'))
       .optional()
@@ -126,6 +139,10 @@ const documentDetailSchema = documentSummarySchema
     based_on_document_ids: z
       .array(z.string().describe('Source document ID.'))
       .describe('Based-on document relations in published order; no procedure link is inferred.'),
+    corrected_document_ids: z
+      .array(z.string().describe('Corrected work ID for mode get.'))
+      .optional()
+      .describe('Works this corrigendum explicitly corrects, in published order.'),
     public_register_ref: z
       .string()
       .optional()
@@ -154,7 +171,7 @@ const documentDetailSchema = documentSummarySchema
 export const searchDocumentsTool = tool('euparl_search_documents', {
   title: 'Search parliamentary documents',
   description:
-    "Search adopted texts, committee documents, plenary documents, or MEP declarations on awareness of conflicts of interest (source mep_declarations); mode get with document_id returns any work's metadata and source-file links, not extracted text. Get takes document IDs from every tool, whatever the family; parent_document_ids lead from subdivisions to parent files, and adopted and based-on relations read with mode get, though a target can be unavailable upstream. Detail procedure_ids add the procedure an adopted text, plenary or committee document publishes on its family record; adopted and based-on relations never imply procedure links. Filters: text and sitting dates serve adopted_texts; title and related_process_id serve adopted_texts and mep_declarations; person_id, awareness_of_conflict, committee and capacity_role serve mep_declarations. Source committee takes term but no year, source plenary year but no term. euparl_list_reference topic document_types lists work_type codes. Adopted-text rows carry title, date and procedure_ids; declaration rows add what was declared, capacities and version links; committee and plenary rows carry identity only, so their title and date need mode get. Non-keyword adopted texts sort by document_id; keyword searches keep relevance order, and declaration searches past 100 matches read aligned 100-row pages; either can repeat or omit records across pages. Adopted texts and declarations reach the first 10000 results; continue with page.next_offset when present, otherwise narrow the filters.",
+    "Search adopted texts, committee documents, plenary documents, or MEP declarations on awareness of conflicts of interest (source mep_declarations); mode get with document_id returns any work's metadata and source-file links, not extracted text. Get takes document IDs from every tool, whatever the family; parent_document_ids lead from subdivisions to parent files, and adopted and based-on relations read with mode get, though a target can be unavailable upstream. Detail procedure_ids add the procedure an adopted text, plenary or committee document publishes on its family record; adopted and based-on relations never imply procedure links. Filters: text and sitting dates serve adopted_texts; title and related_process_id serve adopted_texts and mep_declarations; person_id, awareness_of_conflict, committee and capacity_role serve mep_declarations. Source committee takes term but no year, source plenary year but no term. euparl_list_reference topic document_types lists work_type codes. Adopted-text rows carry title, date, procedure_ids and published corrigenda; declaration rows add what was declared, capacities and version links; committee and plenary rows carry identity only, so their title and date need mode get. Adopted texts sort by document_id without keywords or with order sorted. Default keyword relevance and declaration searches past 100 matches can repeat or omit records across pages; declarations use aligned 100-row pages. Adopted texts and declarations reach the first 10000 results; continue with page.next_offset when present, otherwise narrow the filters.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
@@ -177,6 +194,12 @@ export const searchDocumentsTool = tool('euparl_search_documents', {
       title: optionalString().describe(
         'adopted_texts and mep_declarations only: title search in the requested language. A declaration title names the member, capacity, committee and procedure.',
       ),
+      order: z
+        .enum(['relevance', 'sorted'])
+        .optional()
+        .describe(
+          'Adopted-text keyword searches: relevance by default, or sorted by document ID. Without keywords, the existing order applies.',
+        ),
       year: z
         .number()
         .int()
@@ -261,7 +284,7 @@ export const searchDocumentsTool = tool('euparl_search_documents', {
     {
       reason: 'upstream_paging_stalled',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'An aligned adopted-text or declaration page is short against the upstream total.',
+      when: 'Short aligned adopted-text or declaration page despite total, or repeated ID in sorted keyword pages.',
       recovery:
         'Retry the same euparl tool call later; do not treat an incomplete lookup as a complete result.',
       thrownBy: 'service',

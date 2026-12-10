@@ -379,7 +379,7 @@ describe('Parliament reference codes', () => {
     )?.description;
     expect(speeches).toContain('not transcripts');
     expect(speeches).toContain(
-      'Search returns at most 400 rows per call, 1000 with text or title keywords',
+      'Search returns at most 400 rows per call, 1000 with relevance-ordered text or title keywords. Sorted keyword pages use the non-keyword bound.',
     );
     expect(speeches).toContain('at most 100 search rows per call');
     expect(

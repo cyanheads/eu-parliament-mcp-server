@@ -4,6 +4,7 @@
  */
 import { createHash } from 'node:crypto';
 import { conflict, serializationError, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { z } from 'zod';
 import type {
   MultiValuedLocalized,
   RawAdoptedTextRow,
@@ -137,6 +138,10 @@ export function canonicalId(value: string, noun: Noun, input?: IdInput): string 
         { retryable: false },
       );
 }
+/** A group reference with neither a supported identifier nor URI cannot be joined. */
+export function groupRecordId(reference: string): string | undefined {
+  return parsedId(withoutPrefixes(reference, 'organization'), 'organization');
+}
 /**
  * Citations the tools return beside document identifiers (labels, register references, decision
  * labels), each with the identifier prefixes it can name in reading order. B- motions and QOB-
@@ -192,8 +197,8 @@ export function references(value: Reference | Reference[] | undefined): string[]
   return toArray(value).map((item) => (typeof item === 'string' ? item : item.id));
 }
 type LinkedNoun = 'document' | 'person' | 'activity';
-function linkedId(value: string, noun: LinkedNoun, record: string, notices: string[]) {
-  const id = parsedId(withoutPrefixes(value, noun), noun);
+function linkedId(value: unknown, noun: LinkedNoun, record: string, notices: string[]) {
+  const id = typeof value === 'string' ? parsedId(withoutPrefixes(value, noun), noun) : undefined;
   if (id === undefined)
     notices.push(
       `Parliament published a malformed ${noun} reference ${JSON.stringify(value)} on ${record}; the reference was omitted.`,
@@ -357,6 +362,29 @@ export function normalizeDocumentSummary(raw: RawDocument) {
     source_url: sourceUrl(raw.id),
   };
 }
+const correctionReference = z.object({
+  id: z.unknown().optional(),
+  document_date: z.unknown().optional(),
+});
+
+/** Validate secondary correction links independently so one malformed link cannot hide the work. */
+export function normalizeCorrigenda(raw: unknown, record: string, notices: string[]) {
+  if (raw === undefined || raw === null) return;
+  const entries = (Array.isArray(raw) ? raw : [raw]).flatMap((reference: unknown) => {
+    const parsed = correctionReference.safeParse(reference);
+    const id = parsed.success ? parsed.data.id : reference;
+    const document_id = linkedId(
+      typeof id === 'object' || id === undefined ? null : id,
+      'document',
+      record,
+      notices,
+    );
+    if (document_id === undefined) return [];
+    const date = parsed.success ? parsed.data.document_date : undefined;
+    return [{ document_id, ...field('date', typeof date === 'string' ? date : undefined) }];
+  });
+  return entries.length ? entries : undefined;
+}
 /**
  * Adopted-text search row: the sparse identity plus the title in the requested language (the list
  * publishes no other, so a row without it has none), the date, and the procedures its family
@@ -373,6 +401,7 @@ export function normalizeAdoptedTextRow(
     ...field('title', titleInLanguage(raw.title_dcterms, language)),
     ...field('date', raw.document_date),
     procedure_ids: procedureIds(raw.inverse_created_a_realization_of, summary.document_id, notices),
+    ...field('corrigenda', normalizeCorrigenda(raw.inverse_corrects, summary.document_id, notices)),
   };
 }
 /**
@@ -397,6 +426,7 @@ export type Capacity = ReturnType<typeof normalizeCapacity>;
 /** Relations a document publishes only on its family record, which document get reads. */
 export interface FamilyRelations {
   capacities?: Capacity[];
+  corrigenda?: NonNullable<ReturnType<typeof normalizeCorrigenda>>;
   previous_version_ids?: string[];
   procedure_ids?: string[];
   superseded_by_ids?: string[];
@@ -461,6 +491,11 @@ export function normalizeDocument(
     Object.assign(expressionTitles, expression.title);
   const maps = raw.title_dcterms ?? expressionTitles;
   const summary = normalizeDocumentSummary(raw);
+  const correctedIds = normalizeCorrigenda(raw.corrects, summary.document_id, notices)?.map(
+    ({ document_id }) => document_id,
+  );
+  if (family.corrigenda?.length)
+    notices.push('Parliament publishes corrigenda for this text; read them before citing it.');
   return {
     ...summary,
     ...field('title', localizedTitle(maps, language, notices)),
@@ -477,6 +512,8 @@ export function normalizeDocument(
     parent_document_ids: linkedIds(raw.is_part_of, 'document', summary.document_id, notices),
     adopted_document_ids: linkedIds(raw.adopts, 'document', summary.document_id, notices),
     based_on_document_ids: linkedIds(raw.based_on, 'document', summary.document_id, notices),
+    ...field('corrigenda', family.corrigenda),
+    ...field('corrected_document_ids', correctedIds),
     ...field('public_register_ref', raw.notation_publicRegister),
     ...field('awareness_of_conflict', raw.awarenessOfConflict),
     ...field('conflict_description', raw.conflictDescription),
@@ -1065,15 +1102,20 @@ export function recordedVoters(raw: RawDecision, notices: string[]): RecordedVot
 }
 /** One row per roster value, by voters descending, then value; the row without a value last. */
 function tallyRows<K extends string>(key: K, tallies: Map<string | undefined, Tally>) {
-  const voters = (tally: Tally) => tally.favor + tally.against + tally.abstention;
   return [...tallies]
     .sort(
       ([a, x], [b, y]) =>
         Number(a === undefined) - Number(b === undefined) ||
-        voters(y) - voters(x) ||
+        tallyTotal(y) - tallyTotal(x) ||
         compareText(a ?? '', b ?? ''),
     )
     .map(([value, tally]) => ({ ...field(key, value), ...tally }));
+}
+function tallyTotal(tally: Tally): number {
+  return tally.favor + tally.against + tally.abstention;
+}
+function compareDimension(a: string | undefined, b: string | undefined): number {
+  return Number(a === undefined) - Number(b === undefined) || compareText(a ?? '', b ?? '');
 }
 /**
  * The group label and alpha-2 country a voter is counted under; an absent value counts in that
@@ -1083,17 +1125,9 @@ export interface VoterPlacement {
   country?: string | undefined;
   political_group?: string | undefined;
 }
-/**
- * Recorded voters tallied by the group and the country their roster row publishes, or for voters
- * the roster lacks, the placement `records` holds from their member records. Voters in neither are
- * counted in no row. Both lists hold each voter once, in first-recorded order.
- */
-export function voterBreakdown(
-  voters: RecordedVoters,
-  roster: readonly RawMep[],
-  records: ReadonlyMap<string, VoterPlacement> = new Map(),
-) {
-  const members = new Map<string, VoterPlacement>(
+/** Index the sitting-date roster by canonical voter identity. */
+export function voterRosterPlacements(roster: readonly RawMep[]): Map<string, VoterPlacement> {
+  return new Map(
     roster.map((row) => [
       canonicalId(row.identifier ?? row.id, 'person'),
       {
@@ -1102,8 +1136,23 @@ export function voterBreakdown(
       },
     ]),
   );
+}
+/**
+ * Recorded voters tallied by the group and the country their roster row publishes, or for voters
+ * the roster lacks, the placement `records` holds from their member records. Voters in neither are
+ * counted in no row. Both lists hold each voter once, in first-recorded order.
+ */
+export function voterBreakdown(
+  voters: RecordedVoters,
+  members: ReadonlyMap<string, VoterPlacement>,
+  records: ReadonlyMap<string, VoterPlacement>,
+  groupCountries: boolean,
+) {
   const groups = new Map<string | undefined, Tally>();
   const countries = new Map<string | undefined, Tally>();
+  const pairs = groupCountries
+    ? new Map<string | undefined, Map<string | undefined, Tally>>()
+    : undefined;
   const count = (
     tallies: Map<string | undefined, Tally>,
     value: string | undefined,
@@ -1119,16 +1168,43 @@ export function voterBreakdown(
     for (const id of voters[position]) {
       const seated = members.get(id);
       const placement = seated ?? records.get(id);
-      if (placement === undefined) unmatched.add(id);
-      else {
-        if (seated === undefined) fromRecords.add(id);
-        count(groups, placement.political_group, position);
-        count(countries, placement.country, position);
+      if (placement === undefined) {
+        unmatched.add(id);
+        continue;
+      }
+      if (seated === undefined) fromRecords.add(id);
+      count(groups, placement.political_group, position);
+      count(countries, placement.country, position);
+      if (pairs) {
+        let byCountry = pairs.get(placement.political_group);
+        if (byCountry === undefined) {
+          byCountry = new Map();
+          pairs.set(placement.political_group, byCountry);
+        }
+        count(byCountry, placement.country, position);
       }
     }
+  const joint =
+    pairs &&
+    [...pairs]
+      .flatMap(([group, byCountry]) =>
+        [...byCountry].map(([country, tally]) => ({ group, country, tally })),
+      )
+      .sort(
+        (a, b) =>
+          tallyTotal(b.tally) - tallyTotal(a.tally) ||
+          compareDimension(a.group, b.group) ||
+          compareDimension(a.country, b.country),
+      )
+      .map(({ group, country, tally }) => ({
+        ...field('political_group', group),
+        ...field('country', country),
+        ...tally,
+      }));
   return {
     political_groups: tallyRows('political_group', groups),
     countries: tallyRows('country', countries),
+    ...field('group_countries', joint),
     member_record_mep_ids: [...fromRecords],
     unmatched_mep_ids: [...unmatched],
   };
@@ -1141,43 +1217,47 @@ export function intervalIncludes(
 ): boolean {
   return start !== undefined && start <= date && (end === undefined || date <= end);
 }
-/**
- * What a member record publishes for `date` (YYYY-MM-DD) through the memberships whose interval
- * includes it, both ends inclusive: the organization of its EU_POLITICAL_GROUP memberships and
- * the `represents` URI of its MEMBER_PARLIAMENT ones, each only when exactly one distinct value
- * applies. Nothing is taken from citizenship or another date's memberships.
- */
+const membershipDates = { start: z.string(), end: z.string().optional() };
+/** Validates retained affiliation intervals when reopening the owned cache payload. */
+export const memberRecordIntervalsSchema = z.array(
+  z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('group'), ...membershipDates, organization: z.string().optional() }),
+    z.object({ kind: z.literal('mandate'), ...membershipDates, countries: z.array(z.string()) }),
+  ]),
+);
+type AffiliationInterval = z.infer<typeof memberRecordIntervalsSchema>[number];
+
+/** Keeps only dated membership fields used for fallback placement across sitting dates. */
+export function memberRecordIntervals(raw: RawMep): AffiliationInterval[] {
+  const code = (published: string | undefined) => published?.slice(published.lastIndexOf('/') + 1);
+  const intervals: AffiliationInterval[] = [];
+  for (const membership of raw.hasMembership ?? []) {
+    const start = membership.memberDuring?.startDate;
+    if (start === undefined) continue;
+    const end = membership.memberDuring?.endDate;
+    if (code(membership.membershipClassification) === 'EU_POLITICAL_GROUP')
+      intervals.push({ kind: 'group', start, end, organization: membership.organization });
+    if (code(membership.role) === 'MEMBER_PARLIAMENT')
+      intervals.push({ kind: 'mandate', start, end, countries: references(membership.represents) });
+  }
+  return intervals;
+}
+
+/** Selects each unique affiliation value on the sitting date, both interval ends inclusive. */
 export function memberRecordAffiliation(
-  raw: RawMep,
+  intervals: readonly AffiliationInterval[],
   date: string,
 ): { group?: string; represents?: string } {
-  const code = (published: string | undefined) => published?.slice(published.lastIndexOf('/') + 1);
-  const including = (raw.hasMembership ?? []).filter(({ memberDuring }) =>
-    intervalIncludes(memberDuring?.startDate, memberDuring?.endDate, date),
-  );
-  const single = (values: (string | undefined)[]) => {
-    const distinct = new Set(values);
-    return distinct.size === 1 ? [...distinct][0] : undefined;
-  };
+  const groups = new Set<string | undefined>();
+  const countries = new Set<string>();
+  for (const interval of intervals) {
+    if (!intervalIncludes(interval.start, interval.end, date)) continue;
+    if (interval.kind === 'group') groups.add(interval.organization);
+    else for (const country of interval.countries) countries.add(country);
+  }
   return {
-    ...field(
-      'group',
-      single(
-        including
-          .filter(
-            (membership) => code(membership.membershipClassification) === 'EU_POLITICAL_GROUP',
-          )
-          .map((membership) => membership.organization),
-      ),
-    ),
-    ...field(
-      'represents',
-      single(
-        including
-          .filter((membership) => code(membership.role) === 'MEMBER_PARLIAMENT')
-          .flatMap((membership) => references(membership.represents)),
-      ),
-    ),
+    ...field('group', groups.size === 1 ? groups.values().next().value : undefined),
+    ...field('represents', countries.size === 1 ? countries.values().next().value : undefined),
   };
 }
 /** Compact whole-decision catalogue row. */
@@ -1335,13 +1415,24 @@ function memberPositions(
           : ('partial' as const),
   };
 }
-/** Strict all-token matching after Unicode decomposition. */
+const rosterNameFolds = Object.entries({
+  ł: 'l',
+  ø: 'o',
+  đ: 'd',
+  ð: 'd',
+  ß: 'ss',
+  æ: 'ae',
+  œ: 'oe',
+  þ: 'th',
+  ı: 'i',
+  ħ: 'h',
+});
+
+/** Normalize roster name tokens, including common ASCII spellings of letters that survive NFKD. */
 export function normalizeName(value: string): string {
-  return value
-    .toLowerCase()
-    .normalize('NFKD')
-    .replace(/\p{M}/gu, '')
-    .replace(/[^\p{L}\p{N}\s]/gu, ' ');
+  let name = value.toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '');
+  for (const [letter, spelling] of rosterNameFolds) name = name.replaceAll(letter, spelling);
+  return name.replace(/[^\p{L}\p{N}\s]/gu, ' ');
 }
 /** Results Parliament exposes to one speech, adopted-text, MEP declaration or unfiltered procedure search. */
 export const searchResultWindow = 10_000;

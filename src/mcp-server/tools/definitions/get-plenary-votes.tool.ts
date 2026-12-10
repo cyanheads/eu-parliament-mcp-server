@@ -270,7 +270,13 @@ export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
         .boolean()
         .default(false)
         .describe(
-          'Decision mode only; default false. True adds breakdown: recorded favor, against and abstention voters tallied by the political group and country published for each on the sitting date (the euparl_search_meps roster for that mandate_date), one extra request, plus one per voter it leaves out and one per group among them. A decision that does not publish all three recorded voter arrays (a hand vote), whose arrays name no person, or an unreadable roster returns no breakdown, with a notice.',
+          'Decision mode only; default false. True tallies recorded favor, against and abstention voters by political group and country for the sitting date (the euparl_search_meps roster for that mandate_date). Reads the roster plus uncached details for omitted voters and their groups. Missing recorded voter arrays (as on hand votes), arrays naming no person or an unreadable roster return no breakdown, with a notice.',
+        ),
+      group_countries: z
+        .boolean()
+        .optional()
+        .describe(
+          'Decision mode with breakdown true: adds group-by-country counts without extra reads.',
         ),
       ...pagingInputFields('sittings', 'agenda_items', 'vote_items', 'decisions', 'voters'),
       snapshot: optionalString().describe(
@@ -398,6 +404,27 @@ export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
             )
             .describe(
               'One row per country, by voters descending then code; the row without country last.',
+            ),
+          group_countries: z
+            .array(
+              z
+                .object({
+                  political_group: z
+                    .string()
+                    .optional()
+                    .describe('Sitting-date group label, when known.'),
+                  country: z
+                    .string()
+                    .optional()
+                    .describe('Sitting-date alpha-2 country, when known.'),
+                  ...tallyFields,
+                })
+                .strict()
+                .describe('Recorded voters in one group-country pair.'),
+            )
+            .optional()
+            .describe(
+              'Requested joint counts, sorted by total descending, then group and country. Missing values sort last in ties.',
             ),
           member_record_mep_ids: z
             .array(z.string().describe('Recorded voter person ID.'))

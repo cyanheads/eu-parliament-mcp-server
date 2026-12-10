@@ -33,6 +33,28 @@ const snapshotOf = (data: Record<string, unknown>) =>
 afterEach(() => vi.useRealTimers());
 
 describe('euparl_search_meps contract', () => {
+  it.each(['Brylka', 'Bryłka'])(
+    'finds both members with equivalent spelling %s',
+    async (name_contains) => {
+      installToolHttp(() =>
+        envelopeResponse([
+          { id: 'person/257064', label: 'Anna BRYŁKA', sortLabel: 'A' },
+          { id: 'person/900000003', label: 'Anna BRYLKA', sortLabel: 'B' },
+        ]),
+      );
+      const result = await runToolContract(searchMepsTool, {
+        name_contains: `Anna ${name_contains}`,
+      });
+      const data = expectSuccessTwin(result);
+      expect(data.items).toMatchObject([
+        { mep_id: '257064', name: 'Anna BRYŁKA' },
+        { mep_id: '900000003', name: 'Anna BRYLKA' },
+      ]);
+      expect(contractText(result)).toContain('Anna BRYŁKA');
+      expect(contractText(result)).toContain('Anna BRYLKA');
+    },
+  );
+
   it('acquires subsequent upstream pages before diacritic and all-token matching', async () => {
     const fetcher = installToolHttp((_url, _init, index) =>
       Response.json(

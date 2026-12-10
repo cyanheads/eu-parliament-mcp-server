@@ -641,7 +641,7 @@ describe('euparl_search_speeches contract', () => {
     expectErrorTwin(
       await runToolContract(searchSpeechesTool, input),
       'invalid_arguments',
-      'Unknown key snapshot. This tool accepts: mode, speech_id, term, text, title, person_id, original_language, activity_type, sitting_date, sitting_date_end, include_text, offset, limit, language.',
+      'Unknown key snapshot. This tool accepts: mode, speech_id, term, text, title, order, person_id, original_language, activity_type, sitting_date, sitting_date_end, include_text, offset, limit, language.',
     );
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -1174,23 +1174,33 @@ describe('euparl_search_speeches acquisition bound', () => {
       ]);
     },
   );
-  it('reads five aligned pages for an unaligned offset and returns 400 rows from the 151st', async () => {
-    const { ids, sent } = installTerm();
-    const data = expectSuccessTwin(
-      await runToolContract(searchSpeechesTool, { term: 9, offset: 150, limit: 5000 }),
-    );
-    expect((data.items as { speech_id: string }[]).map((row) => row.speech_id)).toEqual(
-      ids.slice(150, 550),
-    );
-    expect(data.page).toEqual({
-      offset: 150,
-      limit: 400,
-      returned: 400,
-      has_more: true,
-      next_offset: 550,
-    });
-    expect(sent()).toEqual([100, 200, 300, 400, 500].map((offset) => [String(offset), '100', '9']));
-  });
+  it.each([{}, { order: 'sorted' as const, title: 'Mercosur' }])(
+    'reads five aligned pages for an unaligned offset with filters %j',
+    async (filters) => {
+      const { ids, sent } = installTerm();
+      const data = expectSuccessTwin(
+        await runToolContract(searchSpeechesTool, {
+          ...filters,
+          term: 9,
+          offset: 150,
+          limit: 5000,
+        }),
+      );
+      expect((data.items as { speech_id: string }[]).map((row) => row.speech_id)).toEqual(
+        ids.slice(150, 550),
+      );
+      expect(data.page).toEqual({
+        offset: 150,
+        limit: 400,
+        returned: 400,
+        has_more: true,
+        next_offset: 550,
+      });
+      expect(sent()).toEqual(
+        [100, 200, 300, 400, 500].map((offset) => [String(offset), '100', '9']),
+      );
+    },
+  );
   it('stops at a known total that ends on an aligned page: 200 speeches from two requests', async () => {
     const { ids, sent } = installTerm(200);
     const data = expectSuccessTwin(
@@ -1309,6 +1319,96 @@ describe('euparl_search_speeches keyword language and relevance notices', () => 
     `Keywords were matched in language ${language}; set language to the language of the query words.`;
   const otherTerm = 'pass term to search the other term.';
   const datedTerm = 'pass the term containing sitting_date.';
+
+  it('keeps the default relevance request at the caller page geometry', async () => {
+    const fetcher = installToolHttp(() => envelopeResponse([speech]));
+    const result = await runToolContract(searchSpeechesTool, {
+      text: 'Mercosur',
+      language: 'fr',
+      offset: 37,
+      limit: 63,
+    });
+    const data = expectSuccessTwin(result);
+    const query = new URL(String(fetcher.mock.calls[0]?.[0])).searchParams;
+    expect(query.has('sort-by')).toBe(false);
+    expect(query.get('offset')).toBe('37');
+    expect(query.get('limit')).toBe('63');
+    expect(data.notice).toBe(keywordOrder);
+    expect(contractText(result)).toContain(keywordOrder);
+  });
+
+  it('aligns sorted keyword pages with text across an upstream boundary', async () => {
+    const fetcher = installToolHttp((url) => {
+      const offset = Number(new URL(String(url)).searchParams.get('offset'));
+      return Response.json({
+        data: Array.from({ length: offset === 0 ? 100 : 2 }, (_, index) =>
+          spoken(`SPEECH-${offset + index}`, { fragments: { en: speechFragments.benifei } }),
+        ),
+        meta: { total: 102 },
+      });
+    });
+    const result = await runToolContract(searchSpeechesTool, {
+      text: 'Mercosur',
+      order: 'sorted',
+      include_text: true,
+      offset: 99,
+      limit: 1000,
+    });
+    const data = expectSuccessTwin(result);
+    expect(data.items).toMatchObject([
+      { speech_id: 'SPEECH-99' },
+      { speech_id: 'SPEECH-100', speaker: 'Brando Benifei, Rapporteur.' },
+      { speech_id: 'SPEECH-101' },
+    ]);
+    expect(data).toMatchObject({ page: { limit: 100, returned: 3, has_more: false } });
+    expect(data.notice).not.toContain(keywordOrder);
+    expect(contractText(result)).toContain('SPEECH-100');
+    expect(contractText(result)).toContain('Brando Benifei, Rapporteur.');
+    expect(contractText(result)).not.toContain(keywordOrder);
+    const queries = fetcher.mock.calls.map(([url]) => new URL(String(url)).searchParams);
+    expect(queries.map((query) => query.get('offset'))).toEqual(['0', '100']);
+    for (const query of queries) {
+      expect(Object.fromEntries(query)).toMatchObject({
+        limit: '100',
+        text: 'Mercosur',
+        'search-language': 'en',
+        'sort-by': 'sitting-date:asc,numbering:asc',
+        'include-output': 'xml_fragment',
+      });
+    }
+  });
+
+  it('rejects order on speech detail before HTTP', async () => {
+    const fetcher = installToolHttp(() => envelopeResponse([speech]));
+    const result = await runToolContract(searchSpeechesTool, {
+      mode: 'get',
+      speech_id: 'SPEECH-1',
+      order: 'sorted',
+    });
+    expectErrorTwin(
+      result,
+      'invalid_mode_fields',
+      'Remove order, or select a mode that accepts order.',
+    );
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 150])('keeps the empty-page notices for sorted keywords at %i', async (offset) => {
+    const fetcher = installToolHttp(() => new Response(null, { status: 204 }));
+    const result = await runToolContract(searchSpeechesTool, {
+      text: 'Mercosur',
+      order: 'sorted',
+      offset,
+    });
+    const data = expectSuccessTwin(result);
+    expect(data).toMatchObject({ items: [], page: { offset, returned: 0, has_more: false } });
+    const notice = offset === 0 ? matchedIn('en') : 'The page at offset 150 returned no speeches.';
+    expect(data.notice).toContain(notice);
+    expect(contractText(result)).toContain(notice);
+    expect(data.notice).not.toContain(keywordOrder);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(queryOf(fetcher).offset).toBe(offset === 0 ? '0' : '100');
+  });
 
   it.each([
     [

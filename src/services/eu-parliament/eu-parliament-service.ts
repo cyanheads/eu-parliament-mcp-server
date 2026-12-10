@@ -11,7 +11,8 @@ import {
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
 import { createCounter, logger, requestContextService } from '@cyanheads/mcp-ts-core/utils';
-import type { z } from 'zod';
+import { z } from 'zod';
+import { BreakdownCache } from './breakdown-cache.js';
 import {
   type ClientOptions,
   type Envelope,
@@ -29,6 +30,7 @@ import {
   documentInputIds,
   type FamilyRelations,
   field,
+  groupRecordId,
   hasActivityType,
   type IdInput,
   intervalIncludes,
@@ -37,8 +39,11 @@ import {
   localized,
   localPage,
   memberRecordAffiliation,
+  memberRecordIntervals,
+  memberRecordIntervalsSchema,
   normalizeAdoptedTextRow,
   normalizeAgendaItem,
+  normalizeCorrigenda,
   normalizeDecision,
   normalizeDecisionSummary,
   normalizeDeclarationRow,
@@ -69,6 +74,7 @@ import {
   type VoterPlacement,
   type VoterPosition,
   voterBreakdown,
+  voterRosterPlacements,
 } from './eu-parliament-normalization.js';
 import {
   documentFamily,
@@ -147,6 +153,7 @@ export interface DocumentsInput extends Paging {
   committee?: string;
   document_id?: string;
   mode?: 'search' | 'get';
+  order?: 'relevance' | 'sorted';
   person_id?: string;
   related_process_id?: string;
   sitting_date?: string;
@@ -163,6 +170,7 @@ export interface SpeechesInput extends Paging {
   activity_type?: string;
   include_text?: boolean;
   mode?: 'search' | 'get';
+  order?: 'relevance' | 'sorted';
   original_language?: string;
   person_id?: string;
   sitting_date?: string;
@@ -201,6 +209,7 @@ export interface VotesInput extends Paging {
   breakdown?: boolean;
   decision_id?: string;
   document_id?: string;
+  group_countries?: boolean;
   label_contains?: string;
   mep_id?: string;
   mode?: 'sittings' | 'agenda_items' | 'vote_items' | 'decisions' | 'decision' | 'voters';
@@ -681,16 +690,18 @@ const alignedPageSize = 100;
  */
 const recordReadReserveMs = 2_000;
 /** Orders document-family rows by canonical document ID, the order of each aligned page. */
-function byDocumentId(a: { id: string; identifier?: string | undefined }, b: typeof a) {
-  return compareText(
-    canonicalId(a.identifier ?? a.id, 'document'),
-    canonicalId(b.identifier ?? b.id, 'document'),
-  );
+function documentRowId(row: { id: string; identifier?: string | undefined }) {
+  return canonicalId(row.identifier ?? row.id, 'document');
+}
+function byDocumentId(a: Parameters<typeof documentRowId>[0], b: typeof a) {
+  return compareText(documentRowId(a), documentRowId(b));
 }
 
 /** Public GET workflow service; one client instance shares pacing across operations. */
 export class EuParliamentService {
   readonly client: EuParliamentClient;
+  private readonly memberIntervals = new BreakdownCache(256 * 1024, memberRecordIntervalsSchema);
+  private readonly groupLabels = new BreakdownCache(32 * 1024, z.string());
   constructor(options: ClientOptions) {
     this.client = new EuParliamentClient(options);
   }
@@ -706,10 +717,17 @@ export class EuParliamentService {
     schema: z.ZodType<T>,
     operation: Operation,
     paging: PageWindow,
-    { compare }: { compare?: (a: T, b: T) => number } = {},
+    {
+      compare,
+      identity,
+    }: {
+      compare?: (a: T, b: T) => number;
+      identity?: ((row: T) => string) | undefined;
+    } = {},
   ): Promise<Envelope<T>> {
     const size = alignedPageSize;
     const data: T[] = [];
+    const seen = new Set<string>();
     let total: number | undefined;
     for (
       let offset = Math.floor(paging.offset / size) * size;
@@ -726,6 +744,15 @@ export class EuParliamentService {
       // Validate acquisition before slicing so the same aligned page is trustworthy at every limit.
       if (total !== undefined && offset + response.data.length < Math.min(offset + size, total))
         stalled();
+      if (identity)
+        for (const row of response.data) {
+          const id = identity(row);
+          if (seen.has(id))
+            stalled(
+              'Parliament repeated a record in aligned pages. Retry the same sorted search at the same offset later.',
+            );
+          seen.add(id);
+        }
       const start = Math.max(0, paging.offset - offset);
       const rows = compare ? response.data.toSorted(compare) : response.data;
       data.push(...rows.slice(start, Math.min(size, paging.offset + paging.limit - offset)));
@@ -974,12 +1001,24 @@ export class EuParliamentService {
       paging.language,
       notices,
     );
-    if (section === 'overview')
+    if (section === 'overview') {
+      const latest = events.findLast((event) => event.date !== undefined);
       return result(
         {
           found: true,
           ...overview,
           section,
+          ...field(
+            'latest_event',
+            latest?.date === undefined
+              ? undefined
+              : {
+                  id: latest.id,
+                  date: latest.date,
+                  ...field('activity_type', latest.activity_type),
+                  ...field('activity_type_values', latest.activity_type_values),
+                },
+          ),
           available_sections: [
             { name: 'events', count: events.length },
             { name: 'participants', count: participants.length },
@@ -990,6 +1029,7 @@ export class EuParliamentService {
         filters,
         notices,
       );
+    }
     if (section === 'events') {
       const page = localPage(events, paging, filters);
       return result(
@@ -1038,6 +1078,7 @@ export class EuParliamentService {
     const operation = this.client.operation(ctx.signal);
     const source = input.source ?? 'adopted_texts';
     const keywords = meaningful(input.text) || meaningful(input.title);
+    const order = keywords ? (input.order ?? 'relevance') : undefined;
     const collection =
       source === 'adopted_texts'
         ? keywords
@@ -1059,6 +1100,7 @@ export class EuParliamentService {
           'source',
           'text',
           'title',
+          'order',
           'year',
           'term',
           'work_type',
@@ -1111,6 +1153,11 @@ export class EuParliamentService {
       );
     }
     forbid(input, ['document_id', 'snapshot']);
+    if (input.order !== undefined && source !== 'adopted_texts')
+      invalidFilter(
+        `order ${JSON.stringify(input.order)} is accepted only with source "adopted_texts", not with source ${JSON.stringify(source)}.`,
+        'Remove order, or search source adopted_texts with text or title.',
+      );
     const narrowing =
       source === 'mep_declarations'
         ? 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role.'
@@ -1153,6 +1200,7 @@ export class EuParliamentService {
     const filters = {
       source,
       language: paging.language,
+      ...field('order', keywords ? input.order : undefined),
       ...field('text', input.text),
       ...field('title', input.title),
       ...field('year', input.year),
@@ -1199,7 +1247,7 @@ export class EuParliamentService {
     };
     const { items, total } =
       source === 'adopted_texts'
-        ? await this.adoptedTextRows(query, keywords, paging, operation, notices)
+        ? await this.adoptedTextRows(query, order, paging, operation, notices)
         : source === 'mep_declarations'
           ? await this.declarationRows(query, paging, operation, notices)
           : await this.client
@@ -1248,30 +1296,31 @@ export class EuParliamentService {
   }
 
   /**
-   * Adopted-text rows in the requested language: keyword searches keep relevance order, disclosed
-   * on a page with rows; other searches read aligned pages reordered by document_id, since
+   * Adopted-text rows in the requested language: relevance searches disclose their order on
+   * pages with rows; sorted searches read aligned pages reordered by document_id, since
    * `language=` returns the page set of the sorted list in varying order. Returned rows without a
    * title in that language are counted.
    */
   private async adoptedTextRows(
     query: Record<string, string | number | undefined>,
-    keywords: boolean,
+    order: DocumentsInput['order'],
     paging: PageWindow & { language: string },
     operation: Operation,
     notices: string[],
   ) {
     const path = documentEndpoints.adopted_texts;
-    const response = keywords
-      ? await this.client.get(path, query, adoptedTextRowSchema, operation)
-      : await this.alignedSearch(
-          path,
-          { ...query, 'sort-by': 'doc-id:asc' },
-          adoptedTextRowSchema,
-          operation,
-          paging,
-          { compare: byDocumentId },
-        );
-    if (keywords && response.data.length) notices.push(relevanceOrder);
+    const response =
+      order === 'relevance'
+        ? await this.client.get(path, query, adoptedTextRowSchema, operation)
+        : await this.alignedSearch(
+            path,
+            { ...query, 'sort-by': 'doc-id:asc' },
+            adoptedTextRowSchema,
+            operation,
+            paging,
+            { compare: byDocumentId, identity: order === 'sorted' ? documentRowId : undefined },
+          );
+    if (order === 'relevance' && response.data.length) notices.push(relevanceOrder);
     const items = response.data.map((raw) =>
       normalizeAdoptedTextRow(raw, paging.language, notices),
     );
@@ -1312,8 +1361,8 @@ export class EuParliamentService {
   }
 
   /**
-   * Relations a document publishes only on its family record: the procedures of an adopted text,
-   * plenary or committee document (read with `language=mul`, so no expression is embedded), and
+   * Relations a document publishes only on its family record: procedures of adopted texts,
+   * plenary and committee documents, and adopted-text corrigenda (read with `language=mul`), and
    * the capacities and version links of an MEP declaration (its route takes no query). Any other
    * work type reads no family record. A missing family record leaves the generic answer, except a
    * declaration's: every declaration publishes one, so its absence is a failed read. A failed read
@@ -1345,6 +1394,12 @@ export class EuParliamentService {
               documentId,
               notices,
             ),
+            ...field(
+              'corrigenda',
+              family === 'adopted_texts'
+                ? normalizeCorrigenda(record.inverse_corrects, documentId, notices)
+                : undefined,
+            ),
           }),
         );
     if (relations === null && !declaration) return {};
@@ -1352,7 +1407,9 @@ export class EuParliamentService {
     notices.push(
       declaration
         ? "The declarant's capacities and version links could not be read from the mep_declarations family record of this document, so capacities, previous_version_ids and superseded_by_ids are absent; repeat the same get to retry."
-        : `The procedure relation could not be read from the ${family} family record of this document, so procedure_ids may be incomplete; repeat the same get to retry.`,
+        : family === 'adopted_texts'
+          ? 'The adopted_texts family record could not be read, so procedure_ids may be incomplete and corrigenda are unavailable; repeat the same get to retry.'
+          : `The procedure relation could not be read from the ${family} family record of this document, so procedure_ids may be incomplete; repeat the same get to retry.`,
     );
     return {};
   }
@@ -1389,8 +1446,9 @@ export class EuParliamentService {
   async searchSpeeches(input: SpeechesInput, ctx: ServiceContext) {
     const operation = this.client.operation(ctx.signal);
     const keywords = meaningful(input.text) || meaningful(input.title);
+    const relevance = keywords && input.order !== 'sorted';
     const text = input.include_text === true;
-    const collection = text ? 'text_speeches' : keywords ? 'keyword_speeches' : 'speeches';
+    const collection = text ? 'text_speeches' : relevance ? 'keyword_speeches' : 'speeches';
     const paging = scopePage(input, collection, searchResultWindow);
     const notices = noticesFor(input, paging, collection);
     const mode = input.mode ?? 'search';
@@ -1423,6 +1481,7 @@ export class EuParliamentService {
       forbid(input, [
         'text',
         'title',
+        'order',
         'person_id',
         'original_language',
         'activity_type',
@@ -1477,7 +1536,7 @@ export class EuParliamentService {
       'sitting-date-end': input.sitting_date_end,
       ...textQuery,
     };
-    const response = keywords
+    const response = relevance
       ? await this.client.get('speeches', query, speechSchema, operation)
       : await this.alignedSearch(
           'speeches',
@@ -1485,8 +1544,9 @@ export class EuParliamentService {
           speechSchema,
           operation,
           paging,
+          { identity: keywords ? activityId : undefined },
         );
-    if (keywords && response.data.length) notices.push(relevanceOrder);
+    if (relevance && response.data.length) notices.push(relevanceOrder);
     const items = response.data.map((raw) =>
       normalizeSpeech(raw, paging.language, notices, { text }),
     );
@@ -1506,6 +1566,7 @@ export class EuParliamentService {
         mode,
         language: paging.language,
         term,
+        ...field('order', keywords ? input.order : undefined),
         ...field('text', input.text),
         ...field('title', input.title),
         ...field('person_id', person_id),
@@ -1582,6 +1643,7 @@ export class EuParliamentService {
     mandate_date: string,
     operation: Operation,
     notices: string[],
+    groupCountries: boolean,
   ) {
     if (voters === undefined) {
       notices.push(
@@ -1607,14 +1669,16 @@ export class EuParliamentService {
       );
       return;
     }
-    const seated = voterBreakdown(voters, roster);
-    if (!seated.unmatched_mep_ids.length) return { mandate_date, ...seated };
+    const seated = voterRosterPlacements(roster);
+    const missing = new Set<string>();
+    for (const ids of Object.values(voters))
+      for (const id of ids) if (!seated.has(id)) missing.add(id);
     const { placed, late } = await this.memberRecordPlacements(
-      seated.unmatched_mep_ids,
+      [...missing],
       mandate_date,
       operation,
     );
-    const breakdown = { mandate_date, ...voterBreakdown(voters, roster, placed) };
+    const breakdown = { mandate_date, ...voterBreakdown(voters, seated, placed, groupCountries) };
     const counted = breakdown.member_record_mep_ids.length;
     if (counted)
       notices.push(
@@ -1636,27 +1700,45 @@ export class EuParliamentService {
   }
 
   /**
-   * Places each of `ids`, voters the `date` roster lacks, from one read of its member record and one
-   * read of each distinct group record (for the label the roster publishes), interleaved so every
-   * voter read so far is complete. Each read is a single attempt inside the operation deadline; no
-   * read starts once the remaining deadline is under `recordReadReserveMs`, and the voters left
-   * count in `late`. A voter whose member or group record is unreadable stays unplaced.
+   * Places voters absent from the dated roster from retained details or single-attempt reads.
+   * Warm details can still place voters once the reserve prevents a new detail request.
    */
   private async memberRecordPlacements(ids: readonly string[], date: string, operation: Operation) {
     const placed = new Map<string, VoterPlacement>();
-    // Group organization → published label; undefined once its single read failed.
+    // Share each attempted label lookup within this call, including failures.
     const labels = new Map<string, string | undefined>();
     const hasTime = () => operation.deadlineAt - this.client.now() >= recordReadReserveMs;
-    for (const [index, id] of ids.entries()) {
-      const late = ids.length - index;
-      if (!hasTime()) return { placed, late };
-      const record = await this.bestEffortDetail('person', id, mepSchema, operation);
-      if (record === undefined) continue;
-      const { group, represents } = memberRecordAffiliation(record, date);
+    let late = 0;
+    for (const id of ids) {
+      operation.callerSignal.throwIfAborted();
+      let intervals = this.memberIntervals.get(id, this.client.now());
+      if (intervals === undefined) {
+        if (!hasTime()) {
+          late++;
+          continue;
+        }
+        const record = await this.bestEffortDetail('person', id, mepSchema, operation);
+        if (record === undefined) continue;
+        intervals = memberRecordIntervals(record);
+        this.memberIntervals.set(id, intervals, this.client.now());
+      }
+      const { group: reference, represents } = memberRecordAffiliation(intervals, date);
+      const group = reference === undefined ? undefined : groupRecordId(reference);
+      if (reference !== undefined && group === undefined) continue;
       if (group !== undefined && !labels.has(group)) {
-        if (!hasTime()) return { placed, late };
-        const body = await this.bestEffortDetail('organization', group, bodySchema, operation);
-        labels.set(group, typeof body?.label === 'string' ? body.label : undefined);
+        let label = this.groupLabels.get(group, this.client.now());
+        if (label === undefined) {
+          if (!hasTime()) {
+            late++;
+            continue;
+          }
+          const body = await this.bestEffortDetail('organization', group, bodySchema, operation);
+          if (typeof body?.label === 'string') {
+            label = body.label;
+            this.groupLabels.set(group, label, this.client.now());
+          }
+        }
+        labels.set(group, label);
       }
       const political_group = group === undefined ? undefined : labels.get(group);
       if (group !== undefined && political_group === undefined) continue;
@@ -1665,23 +1747,22 @@ export class EuParliamentService {
         country: represents === undefined ? undefined : representedCountry(represents),
       });
     }
-    return { placed, late: 0 };
+    return { placed, late };
   }
 
   /**
-   * One attempt at the `/meps/{id}` or `/corporate-bodies/{id}` record `reference` names, inside
-   * the operation deadline. A miss, any classified failure, a malformed reference or record, or a
+   * One attempt at the `/meps/{id}` or `/corporate-bodies/{id}` record for canonical `id`, inside
+   * the operation deadline. A miss, any classified failure, a malformed record, or a
    * record of another identity gives undefined. Caller cancellation and unclassified throws
    * propagate.
    */
   private async bestEffortDetail<T extends { id: string }>(
     noun: 'person' | 'organization',
-    reference: string,
+    id: string,
     schema: z.ZodType<T>,
     operation: Operation,
   ): Promise<T | undefined> {
     try {
-      const id = canonicalId(reference, noun);
       const route = noun === 'person' ? 'meps' : 'corporate-bodies';
       const response = await this.client.get(`${route}/${id}`, {}, schema, operation, {
         attempts: 1,
@@ -2023,6 +2104,11 @@ export class EuParliamentService {
         'Name resolution fields are supported only in voters mode.',
         'Remove resolve_names and roster_term, or use mode voters with decision_id and position.',
       );
+    if (input.group_countries && (mode !== 'decision' || !input.breakdown))
+      invalidMode(
+        'group_countries requires decision mode with breakdown true.',
+        'Remove group_countries, or use mode decision with breakdown true.',
+      );
     if (mode !== 'decision' && input.breakdown)
       invalidMode(
         'breakdown is supported only in decision mode.',
@@ -2264,11 +2350,14 @@ export class EuParliamentService {
             sittingDate,
             operation,
             notices,
+            input.group_countries === true,
           )
         : undefined;
       return result(
         { mode, sitting_id, decision_id, decision, ...field('breakdown', breakdown) },
-        input.breakdown ? { ...filters, breakdown: true } : filters,
+        input.breakdown
+          ? { ...filters, breakdown: true, ...(input.group_countries && { group_countries: true }) }
+          : filters,
         notices,
       );
     }

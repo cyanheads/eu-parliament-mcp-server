@@ -183,6 +183,31 @@ describe('Parliament domain workflows', () => {
       }
     },
   );
+  it.each(['speeches', 'adopted texts'] as const)(
+    'rejects a full repeated upstream page in sorted keyword %s with a recovery hint',
+    async (family) => {
+      const first = Array.from({ length: 100 }, (_, i) => ({
+        id: `eli/dl/${family === 'speeches' ? 'event' : 'doc'}/ID-${i}`,
+      }));
+      const fetcher = vi
+        .fn<typeof fetch>()
+        .mockImplementation(async () => Response.json({ data: first, meta: { total: 200 } }));
+      const service = makeService(fetcher);
+      const input = { text: 'budget', order: 'sorted', offset: 99, limit: 2 } as const;
+      const call =
+        family === 'speeches'
+          ? service.searchSpeeches(input, context())
+          : service.searchDocuments(input, context());
+      await expect(call).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        message: expect.stringContaining('Retry the same sorted search at the same offset'),
+        data: { reason: 'upstream_paging_stalled', retryable: false },
+      });
+      expect(
+        fetcher.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('offset')),
+      ).toEqual(['0', '100']);
+    },
+  );
   it('keeps the original operation deadline across aligned pages and returns no partial success', async () => {
     let now = 0;
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => {
@@ -328,6 +353,52 @@ describe('Parliament domain workflows', () => {
       if (result.data.mode !== 'search') throw new Error('Expected search');
       return { ...result.data, enrichment: result.enrichment };
     };
+    it.each([{ limits: [100] }, { limits: [37] }, { limits: [63] }, { limits: [79, 63] }])(
+      'walks sorted keyword pages with caller limits $limits',
+      async ({ limits }) => {
+        const { fetcher, queries } = upstream();
+        const service = makeService(fetcher);
+        const ids: string[] = [];
+        for (let offset = 0, index = 0; ; index++) {
+          const page = await search(service, {
+            title: 'hydrogen',
+            order: 'sorted',
+            offset,
+            limit: limits[index % limits.length]!,
+          });
+          ids.push(...page.items.map((row) => row.document_id));
+          expect(page.enrichment.notice).not.toContain('relevance order');
+          if (page.page.next_offset === undefined) break;
+          offset = page.page.next_offset;
+        }
+        expect(ids).toEqual(pool);
+        for (const query of queries) {
+          expect(Object.fromEntries(query)).toMatchObject({
+            limit: '100',
+            title: 'hydrogen',
+            language: 'en',
+            'sort-by': 'doc-id:asc',
+          });
+          expect(Number(query.get('offset')) % 100).toBe(0);
+        }
+      },
+    );
+    it('rejects order with declaration title searches before HTTP', async () => {
+      const { fetcher } = upstream();
+      await expect(
+        search(makeService(fetcher), {
+          source: 'mep_declarations',
+          title: 'hydrogen',
+          order: 'sorted',
+        }),
+      ).rejects.toMatchObject({
+        message: expect.stringContaining(
+          'order "sorted" is accepted only with source "adopted_texts", not with source "mep_declarations"',
+        ),
+        data: { reason: 'invalid_filter' },
+      });
+      expect(fetcher).not.toHaveBeenCalled();
+    });
     it('reorders every aligned page by document_id, so a walk at any caller limit reads the set once in order', async () => {
       const { fetcher, queries } = upstream((id) => ({ title_dcterms: { en: `Title ${id}` } }));
       const service = makeService(fetcher);
@@ -1421,7 +1492,7 @@ describe('Parliament domain workflows', () => {
       return data.document;
     };
     const degraded =
-      'The procedure relation could not be read from the adopted_texts family record of this document, so procedure_ids may be incomplete; repeat the same get to retry.';
+      'The adopted_texts family record could not be read, so procedure_ids may be incomplete and corrigenda are unavailable; repeat the same get to retry.';
 
     it.each([
       [

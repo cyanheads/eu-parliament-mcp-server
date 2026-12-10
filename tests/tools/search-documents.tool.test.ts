@@ -815,6 +815,145 @@ describe('euparl_search_documents contract', () => {
     });
   });
 
+  describe('published corrigenda', () => {
+    const id = 'TA-9-2024-0345';
+    const work = {
+      id: `eli/dl/doc/${id}`,
+      work_type: 'def/ep-document-types/TEXT_ADOPTED',
+      title_dcterms: { en: 'Adopted text' },
+    };
+    const expected = [
+      { document_id: `${id}-COR01`, date: '2024-10-29' },
+      { document_id: `${id}-COR02`, date: '2024-10-29' },
+      { document_id: `${id}-COR03` },
+    ];
+    const inverse_corrects = [
+      { id: `eli/dl/doc/${id}-COR01`, document_date: '2024-10-29' },
+      { id: `https://data.europarl.europa.eu/eli/dl/doc/${id}-COR02`, document_date: '2024-10-29' },
+      { id: `eli/dl/doc/${id}-COR03` },
+      { id: 'eli/dl/doc/' },
+    ];
+    const input = { mode: 'get', document_id: id } as const;
+
+    it('keeps generic detail when a family record is missing', async () => {
+      const fetcher = installToolHttp((_url, _init, index) =>
+        index === 0 ? envelopeResponse([work]) : new Response(null, { status: 404 }),
+      );
+      const data = expectSuccessTwin(await runToolContract(searchDocumentsTool, input));
+      expect(data.document).toMatchObject({ document_id: id, procedure_ids: [] });
+      expect(data.document).not.toHaveProperty('corrigenda');
+      expect(data).not.toHaveProperty('notice');
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+
+    it('reads both directions of published correction links without another request', async () => {
+      const fetcher = installToolHttp((_url, _init, index) => {
+        if (index === 0) return envelopeResponse([work]);
+        if (index === 1) return envelopeResponse([{ id: work.id, inverse_corrects }]);
+        return envelopeResponse([
+          {
+            id: `eli/dl/doc/${id}-COR01`,
+            work_type: 'def/ep-document-types/CORRIGENDUM',
+            corrects: work.id,
+          },
+        ]);
+      });
+      const text = expectSuccessTwin(await runToolContract(searchDocumentsTool, input));
+      expect(text.document).toMatchObject({ corrigenda: expected, procedure_ids: [] });
+      expect(text.notice).toContain('corrigenda');
+      expect(text.notice).toContain('malformed document reference "eli/dl/doc/"');
+      const correction = expectSuccessTwin(
+        await runToolContract(searchDocumentsTool, { mode: 'get', document_id: `${id}-COR01` }),
+      );
+      expect(correction.document).toMatchObject({
+        corrected_document_ids: [id],
+        procedure_ids: [],
+      });
+      expect(fetcher).toHaveBeenCalledTimes(3);
+    });
+
+    it.each([{}, { text: 'adopted text' }])(
+      'keeps correction links on adopted-text search rows (%j)',
+      async (filters) => {
+        const fetcher = installToolHttp(() =>
+          envelopeResponse([
+            { ...work, inverse_corrects },
+            { ...work, id: 'eli/dl/doc/TA-9-2024-0346' },
+          ]),
+        );
+        const data = expectSuccessTwin(await runToolContract(searchDocumentsTool, filters));
+        const [withCorrection, withoutCorrection] = z.array(z.unknown()).parse(data.items);
+        expect(withCorrection).toMatchObject({ document_id: id, corrigenda: expected });
+        expect(withoutCorrection).toMatchObject({ document_id: 'TA-9-2024-0346' });
+        expect(withoutCorrection).not.toHaveProperty('corrigenda');
+        expect(fetcher).toHaveBeenCalledOnce();
+      },
+    );
+
+    it('distinguishes unavailable correction data when the family request fails', async () => {
+      const fetcher = installToolHttp((_url, _init, index) =>
+        index === 0 ? envelopeResponse([work]) : new Response(null, { status: 503 }),
+      );
+      const data = expectSuccessTwin(await runToolContract(searchDocumentsTool, input));
+      expect(data.document).toMatchObject({ document_id: id, procedure_ids: [] });
+      expect(data.document).not.toHaveProperty('corrigenda');
+      expect(data.notice).toContain('corrigenda');
+      expect(data.notice).toContain('repeat the same get to retry');
+      expect(fetcher).toHaveBeenCalledTimes(2);
+    });
+
+    it('keeps formerly readable work and procedure data with sparse or malformed correction links', async () => {
+      const singleton = { id: `eli/dl/doc/${id}-COR01`, document_date: '2024-10-29' };
+      const fetcher = installToolHttp((_url, _init, index) => {
+        if (index === 0)
+          return envelopeResponse([
+            { ...work, inverse_corrects: singleton },
+            {
+              ...work,
+              id: 'eli/dl/doc/TA-9-2024-0346',
+              inverse_corrects: ['eli/dl/doc/TA-9-2024-0346-COR01', { ignored: true }],
+            },
+          ]);
+        if (index === 1) return envelopeResponse([work]);
+        if (index === 2)
+          return envelopeResponse([
+            {
+              id: work.id,
+              inverse_created_a_realization_of: 'eli/dl/proc/2024-0001',
+              inverse_corrects: [{ ...singleton, document_date: null }, 10],
+            },
+          ]);
+        return envelopeResponse([
+          {
+            id: `eli/dl/doc/${id}-COR01`,
+            corrects: [{ id: work.id }, false],
+          },
+        ]);
+      });
+      const search = expectSuccessTwin(await runToolContract(searchDocumentsTool, {}));
+      expect(search.items).toMatchObject([
+        { document_id: id, corrigenda: [{ document_id: `${id}-COR01`, date: '2024-10-29' }] },
+        {
+          document_id: 'TA-9-2024-0346',
+          corrigenda: [{ document_id: 'TA-9-2024-0346-COR01' }],
+        },
+      ]);
+      expect(search.notice).toContain('malformed document reference');
+      const detail = expectSuccessTwin(await runToolContract(searchDocumentsTool, input));
+      expect(detail.document).toMatchObject({
+        procedure_ids: ['2024-0001'],
+        corrigenda: [{ document_id: `${id}-COR01` }],
+      });
+      expect(detail.notice).toContain('malformed document reference');
+      const correction = expectSuccessTwin(
+        await runToolContract(searchDocumentsTool, { mode: 'get', document_id: `${id}-COR01` }),
+      );
+      expect(correction.document).toMatchObject({ corrected_document_ids: [id] });
+      expect(correction.notice).toContain('malformed document reference');
+      expect(fetcher).toHaveBeenCalledTimes(4);
+    });
+  });
+
   describe('document citations and letter case', () => {
     /** Generic reads answer only the published identities in `records`; every other route 404s. */
     const publish = (records: Record<string, Record<string, unknown>>) =>
@@ -1713,10 +1852,11 @@ describe('euparl_search_documents contract', () => {
       const [row] = z
         .array(z.record(z.string(), z.unknown()))
         .parse(expectSuccessTwin(result).items);
-      // The row carries every key the schema advertises, so the full advertised order is compared.
       const order = advertised();
-      expect(Object.keys(row!)).toEqual(order.row);
-      expect(renderedKeys(result, 'result.items[0].')).toEqual(order.row);
+      expect(order.row).toContain('corrigenda');
+      const declarationOrder = order.row.filter((key) => key !== 'corrigenda');
+      expect(Object.keys(row!)).toEqual(declarationOrder);
+      expect(renderedKeys(result, 'result.items[0].')).toEqual(declarationOrder);
       expect(Object.keys(record(z.array(z.unknown()).parse(row!.capacities)[0]))).toEqual(
         order.capacity,
       );
@@ -1956,7 +2096,7 @@ describe('euparl_search_documents contract', () => {
     expectErrorTwin(
       await runToolContract(searchDocumentsTool, input),
       'invalid_arguments',
-      'Unknown key snapshot. This tool accepts: mode, source, document_id, text, title, year, term, work_type, sitting_date, sitting_date_end, related_process_id, person_id, committee, capacity_role, awareness_of_conflict, offset, limit, language.',
+      'Unknown key snapshot. This tool accepts: mode, source, document_id, text, title, order, year, term, work_type, sitting_date, sitting_date_end, related_process_id, person_id, committee, capacity_role, awareness_of_conflict, offset, limit, language.',
     );
     expect(fetcher).not.toHaveBeenCalled();
   });

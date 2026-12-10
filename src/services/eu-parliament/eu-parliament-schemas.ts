@@ -91,6 +91,8 @@ const documentFields = {
   is_about: referencesSchema,
   adopts: referencesSchema,
   based_on: referencesSchema,
+  // A malformed correction link must not make the primary work unreadable.
+  corrects: z.unknown().optional(),
   notation_publicRegister: z.string().optional(),
 };
 /** What an MEP declaration on awareness of conflicts of interest declares, on every route that serves it. */
@@ -102,11 +104,12 @@ const declarationFields = {
 export const documentSchema = z.object({ ...documentFields, ...declarationFields });
 /**
  * Family record (`/adopted-texts|committee-documents|plenary-documents/{id}`) read only for the
- * relation the generic record lacks, which mixes procedures with sitting events.
+ * relations the generic record lacks: procedures mixed with sitting events, and corrigenda.
  */
 export const documentFamilySchema = z.object({
   id: z.string(),
   inverse_created_a_realization_of: referencesSchema,
+  inverse_corrects: z.unknown().optional(),
 });
 /**
  * Adopted-text list row under `language={code}`: the summary identity plus title, date and the
@@ -121,6 +124,7 @@ export const adoptedTextRowSchema = z.object({
   title_dcterms: multiValuedLocalizedSchema.optional(),
   document_date: z.string().optional(),
   inverse_created_a_realization_of: referencesSchema,
+  inverse_corrects: z.unknown().optional(),
 });
 /**
  * The capacity a member declared in (`ForeseenCapacity`): a role, and the committee, procedure and
