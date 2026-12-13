@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.3](changelog/0.3.x/0.3.3.md) — 2026-12-13
+
+Speech rows link to their parent debate events and transcript items, MEP declarations can be limited to current versions, unfiltered pages reach 10,000 rows, and procedures with multi-role participants read again.
+
 ## [0.3.2](changelog/0.3.x/0.3.2.md) — 2026-12-10
 
 Use sorted keyword walks to collect speeches and adopted texts, and compare national delegations within political groups on recorded votes.
