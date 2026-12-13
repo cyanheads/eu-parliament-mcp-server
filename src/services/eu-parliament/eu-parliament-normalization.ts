@@ -625,20 +625,24 @@ export function normalizeMep(raw: RawMep) {
 export function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
+/** A scalar output field and its `_values` twin, of which a record carries at most one. */
+type ValueFields<K extends string> = { [P in K]?: string } & { [P in `${K}_values`]?: string[] };
 /**
- * A record's activity type as output fields: one published value stays `activity_type`; several
- * go to `activity_type_values` instead, in code-unit order, since no one value stands for the
- * record and Parliament orders the array differently by route.
+ * A multi-valued literal (a record's activity type, a participation's role) as output fields: one
+ * distinct published value stays `key`; several go to `{key}_values` instead, in code-unit order,
+ * since no one value stands for the record and Parliament orders the array differently by route.
  */
-function activityTypeFields(published: string | [string, ...string[]] | undefined): {
-  activity_type?: string;
-  activity_type_values?: string[];
-} {
-  if (published === undefined || typeof published === 'string')
-    return field('activity_type', published);
-  return published.length === 1
-    ? field('activity_type', published[0])
-    : field('activity_type_values', published.toSorted(compareText));
+function valueFields<K extends 'activity_type' | 'role'>(
+  key: K,
+  published: string | [string, ...string[]] | undefined,
+): ValueFields<K> {
+  const distinct = typeof published === 'string' ? [published] : [...new Set(published)];
+  // TypeScript cannot relate `K` to `${K}_values` in a generic mapped type; each branch sets one.
+  return (
+    distinct.length > 1
+      ? field(`${key}_values`, distinct.toSorted(compareText))
+      : field(key, distinct[0])
+  ) as ValueFields<K>;
 }
 /** Whether any published activity type ends in the path segment `code`, such as MEETING_PART. */
 export function hasActivityType(
@@ -666,7 +670,7 @@ export function procedureAgendaItems(rows: RawProcedureAgenda, notices: string[]
       return {
         agenda_item_id,
         ...field('date', item.activity_date),
-        ...activityTypeFields(item.had_activity_type),
+        ...valueFields('activity_type', item.had_activity_type),
         ...field('agenda_point', item.notation_agendaPoint),
         ...field('stage', item.occured_at_stage),
         document_ids: linkedIds(
@@ -685,7 +689,7 @@ function normalizeParticipant(raw: RawParticipation, notices: string[]) {
     id: raw.id,
     person_ids: linkedIds(raw.had_participant_person, 'person', raw.id, notices).toSorted(),
     organization_ids: references(raw.had_participant_organization).toSorted(),
-    ...field('role', raw.participation_role),
+    ...valueFields('role', raw.participation_role),
     ...field('date', raw.activity_date),
     ...field('stage', raw.occured_at_stage),
     ...field('political_group_id', raw.politicalGroup),
@@ -706,7 +710,7 @@ export function normalizeProcedure(raw: RawProcedure, language: string, notices:
       return {
         id,
         ...field('date', event.activity_date),
-        ...activityTypeFields(event.had_activity_type),
+        ...valueFields('activity_type', event.had_activity_type),
         ...field('stage', event.occured_at_stage),
         document_ids: [
           ...new Set(
@@ -1024,12 +1028,20 @@ export function normalizeSpeech(
           : { value: label, language }
         : localized(raw.activity_label, language, notices),
     ),
-    ...activityTypeFields(raw.had_activity_type),
+    ...valueFields('activity_type', raw.had_activity_type),
     participants: toArray(raw.had_participation).map((part) => ({
       person_ids: linkedIds(part.had_participant_person, 'person', part.id, notices),
-      ...field('role', part.participation_role),
+      ...valueFields('role', part.participation_role),
     })),
     document_ids: linkedIds(raw.recorded_in_a_realization_of, 'document', speech_id, notices),
+    parent_event_ids: linkedIds(raw.inverse_consists_of, 'activity', speech_id, notices),
+    parent_document_ids: [
+      ...new Set(
+        recordings.flatMap((recording) =>
+          linkedIds(recording.is_part_of, 'document', speech_id, notices),
+        ),
+      ),
+    ],
     original_languages: recordings.flatMap((recording) =>
       originalLanguages(recording.originalLanguage),
     ),
@@ -1376,7 +1388,7 @@ export function normalizeAgendaItem(
   const agenda_item_id = activityId(raw);
   return {
     agenda_item_id,
-    ...activityTypeFields(raw.had_activity_type),
+    ...valueFields('activity_type', raw.had_activity_type),
     ...field('label', localized(raw.activity_label, language, notices)),
     ...field('heading', localized(raw.headingLabel, language, notices)),
     ...field('order', raw.activity_order),
@@ -1442,10 +1454,12 @@ export const searchResultWindow = 10_000;
  * collection, normalized to `maximum` with a notice.
  */
 export const pageCaps = {
-  procedures: { maximum: 1000, noun: 'procedures' },
+  // The whole window an unfiltered listing exposes, read in one request.
+  procedures: { maximum: searchResultWindow, noun: 'procedures' },
   local_procedures: { maximum: Number.MAX_SAFE_INTEGER, noun: 'process_type procedures' },
-  questions: { maximum: 1000, noun: 'questions' },
-  documents: { maximum: 1000, noun: 'documents' },
+  // One cold 10000-row request stays within 60% of the operation deadline (docs/design.md).
+  questions: { maximum: 10_000, noun: 'questions' },
+  documents: { maximum: 10_000, noun: 'documents' },
   // A titled adopted-text page reads 12 to 20 times the bytes of a view=list page (docs/design.md);
   // strict mode still accepts limits up to the search window, the page bound before titled rows.
   adopted_documents: {

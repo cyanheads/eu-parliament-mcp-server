@@ -4666,7 +4666,6 @@ describe('euparl_get_plenary_votes decision_id sitting date', () => {
     'EXAMPLE-SECOND',
     'eli/dl/event/EXAMPLE-SECOND',
     'https://data.europarl.europa.eu/eli/dl/event/EXAMPLE-SECOND',
-    'mtg-pl-2024-03-13-dec-166051',
     'MTG-PL-2024-03-13',
   ])(
     'reads the sitting for decision_id %s, which carries no MTG-PL-YYYY-MM-DD- prefix, and fails decision_not_found when absent',
@@ -4766,6 +4765,291 @@ describe('euparl_get_plenary_votes decision_id sitting date', () => {
         'Retry with sitting_id 2024-03-13, the date in decision_id.',
         JsonRpcErrorCode.ValidationError,
       );
+      expect(result.structuredContent).toMatchObject({ error: { message } });
+      expect(contractText(result)).toContain(message);
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
+});
+
+const decisionsRoute0313 = '/api/v2/meetings/MTG-PL-2024-03-13/decisions';
+/** Live shape of MTG-PL-2024-03-13-DEC-166051 (voter arrays trimmed; published tallies kept). */
+const aiActDecision = {
+  id: 'eli/dl/event/MTG-PL-2024-03-13-DEC-166051',
+  type: 'Vote',
+  activity_date: '2024-03-13',
+  activity_id: 'MTG-PL-2024-03-13-DEC-166051',
+  activity_label: {
+    en: 'A9-0188/2023 – Brando Benifei, Dragoş Tudorache – Provisional agreement – Am 808',
+  },
+  activity_order: '2.0',
+  decided_on_a_realization_of: ['eli/dl/doc/A-9-2023-0188-AM-808'],
+  decision_method: 'def/ep-decision-methods/VOTE_ELECTRONIC_ROLLCALL',
+  decision_outcome: 'def/ep-statuses/ADOPTED',
+  had_activity_type: 'def/ep-activities/PLENARY_OUTCOME',
+  had_voter_favor: ['person/197448', 'person/1892', 'person/28226'],
+  had_voter_against: ['person/23699'],
+  had_voter_abstention: ['person/197481'],
+  number_of_votes_favor: 523,
+  number_of_votes_against: 46,
+  number_of_votes_abstention: 49,
+  recorded_in_a_realization_of: ['eli/dl/doc/PV-9-2024-03-13-RCV-ITM-003'],
+  inverse_consists_of: ['eli/dl/event/MTG-PL-2024-03-13-VOT-ITM-941757'],
+};
+/** A decision of another 2024-03-13 vote item, so vote_item_id has something to leave out. */
+const budgetDecision = {
+  id: 'eli/dl/event/MTG-PL-2024-03-13-DEC-166086',
+  activity_date: '2024-03-13',
+  activity_id: 'MTG-PL-2024-03-13-DEC-166086',
+  inverse_consists_of: ['eli/dl/event/MTG-PL-2024-03-13-VOT-ITM-941746'],
+};
+const decisionRecords0313 = [aiActDecision, budgetDecision];
+const unmatchedVoteItem =
+  'No decision in this sitting belongs to vote_item_id. Remove vote_item_id to inspect all published decisions.';
+
+describe('euparl_get_plenary_votes decision and vote item ID kinds', () => {
+  it.each([
+    'MTG-PL-2024-03-13-VOT-ITM-941757',
+    'eli/dl/event/MTG-PL-2024-03-13-VOT-ITM-941757',
+    'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-13-VOT-ITM-941757',
+  ])('reads the decisions of vote item %s', async (vote_item_id) => {
+    const fetcher = installToolHttp(() => envelopeResponse(decisionRecords0313));
+    const data = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, { sitting_id: '2024-03-13', vote_item_id }),
+    );
+    expect(data).toMatchObject({
+      decisions: [{ decision_id: 'MTG-PL-2024-03-13-DEC-166051', favor: 523 }],
+      totalCount: 1,
+      appliedFilters: { vote_item_id: 'MTG-PL-2024-03-13-VOT-ITM-941757' },
+    });
+    expect(requestPaths(fetcher)).toEqual([decisionsRoute0313]);
+  });
+
+  it.each([
+    'MTG-PL-2024-03-13-DEC-166051',
+    'eli/dl/event/MTG-PL-2024-03-13-DEC-166051',
+    'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-13-DEC-166051',
+  ])('reads decision %s in decision and voters modes', async (decision_id) => {
+    const fetcher = installToolHttp(() => envelopeResponse(decisionRecords0313));
+    const record = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, {
+        mode: 'decision',
+        sitting_id: '2024-03-13',
+        decision_id,
+      }),
+    );
+    expect(record).toMatchObject({
+      decision_id: 'MTG-PL-2024-03-13-DEC-166051',
+      decision: { favor: 523, against: 46, abstention: 49 },
+    });
+    const voters = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, {
+        mode: 'voters',
+        sitting_id: '2024-03-13',
+        decision_id,
+        position: 'against',
+      }),
+    );
+    expect(voters).toMatchObject({
+      decision_id: 'MTG-PL-2024-03-13-DEC-166051',
+      voters: [{ mep_id: '23699' }],
+      totalCount: 1,
+    });
+    expect(requestPaths(fetcher)).toEqual([decisionsRoute0313, decisionsRoute0313]);
+  });
+
+  /** A -DEC- or -VOT-ITM- substring alone marks no kind: these keep the sitting read. */
+  it.each([
+    ['a procedure decision event', '2021-0106-DEC-DCPL-2024-03-13'],
+    ['a procedure decision event, prefixed', 'eli/dl/event/2021-0106-DEC-DCPL-2024-03-13'],
+    ['a roll-call request', 'MTG-PL-2024-03-13-VOT-ITM-941726-RCV-2'],
+    ['a split-vote request', 'MTG-PL-2024-03-13-VOT-ITM-941726-SPLIT-1'],
+    ['a decision ID with a trailing segment', 'MTG-PL-2024-03-13-DEC-166051-1'],
+  ])(
+    'reads the sitting for %s as vote_item_id %s and selects none',
+    async (_case, vote_item_id) => {
+      const fetcher = installToolHttp(() => envelopeResponse(decisionRecords0313));
+      const data = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, { sitting_id: '2024-03-13', vote_item_id }),
+      );
+      expect(data).toMatchObject({ decisions: [], totalCount: 0, notice: unmatchedVoteItem });
+      expect(requestPaths(fetcher)).toEqual([decisionsRoute0313]);
+    },
+  );
+
+  it.each([
+    ['a procedure decision event', '2021-0106-DEC-DCPL-2024-03-13'],
+    [
+      'a procedure decision event in its URI',
+      'https://data.europarl.europa.eu/eli/dl/event/2021-0106-DEC-DCPL-2024-03-13',
+    ],
+    ['a roll-call request', 'MTG-PL-2024-03-13-VOT-ITM-941726-RCV-2'],
+    ['a separate-vote request', 'MTG-PL-2024-03-13-VOT-ITM-941726-SEPARATE-1'],
+    ['a vote item ID with a third number', 'MTG-PL-2024-03-13-VOT-ITM-941757-1-1'],
+  ])(
+    'reads the sitting for %s as decision_id %s and fails decision_not_found',
+    async (_case, decision_id) => {
+      for (const mode of ['decision', 'voters'] as const) {
+        const fetcher = installToolHttp(() => envelopeResponse(decisionRecords0313));
+        expectErrorTwin(
+          await runToolContract(getPlenaryVotesTool, {
+            mode,
+            sitting_id: '2024-03-13',
+            decision_id,
+            ...(mode === 'voters' && { position: 'favor' }),
+          }),
+          'decision_not_found',
+          missingHint,
+          JsonRpcErrorCode.NotFound,
+        );
+        expect(requestPaths(fetcher)).toEqual([decisionsRoute0313]);
+      }
+    },
+  );
+
+  it.each([
+    ['MTG-PL-2024-03-13-DEC-166051', '2024-03-13'],
+    ['eli/dl/event/MTG-PL-2024-03-13-DEC-166051', 'MTG-PL-2024-03-13'],
+    ['https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-13-DEC-166051', '2024-03-13'],
+    ['mtg-pl-2024-03-13-dec-166051', '2024-03-13'],
+    ['eli/dl/event/Mtg-Pl-2024-03-13-Dec-166051', '2024-03-13'],
+    ['MTG-PL-2025-12-17-DEC-182811', '2025-12-17'],
+    // Kind first: the date in a swapped ID would otherwise route to the wrong sitting.
+    ['MTG-PL-2024-03-12-DEC-1', '2024-03-13'],
+  ])('refuses decision ID %s as vote_item_id before HTTP', async (vote_item_id, sitting_id) => {
+    const fetcher = installToolHttp(() => envelopeResponse(decisionRecords0313));
+    const result = await runToolContract(getPlenaryVotesTool, { sitting_id, vote_item_id });
+    expectErrorTwin(
+      result,
+      'invalid_filter',
+      'Retry with this value as decision_id in mode decision or voters, or call euparl_get_plenary_votes with mode decisions and the same sitting_id to list decisions with their vote_item_ids.',
+      JsonRpcErrorCode.ValidationError,
+    );
+    const message = `vote_item_id ${JSON.stringify(vote_item_id)} is a decision ID: pass it as decision_id. vote_item_id takes a vote item ID, MTG-PL-YYYY-MM-DD-VOT-ITM-N, from a vote_items row, a decision's vote_item_ids or a procedure's PLENARY_VOTE_RESULTS event.`;
+    expect(result.structuredContent).toMatchObject({ error: { message } });
+    expect(contractText(result)).toContain(message);
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['decision', 'MTG-PL-2024-03-13-VOT-ITM-941757', '2024-03-13', {}],
+    [
+      'decision',
+      'eli/dl/event/MTG-PL-2024-03-13-VOT-ITM-941757',
+      'MTG-PL-2024-03-13',
+      { breakdown: true },
+    ],
+    [
+      'voters',
+      'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2024-03-13-VOT-ITM-941757',
+      '2024-03-13',
+      { position: 'favor' },
+    ],
+    [
+      'voters',
+      'mtg-pl-2024-03-13-vot-itm-941757',
+      '2024-03-13',
+      { position: 'against', resolve_names: true, roster_term: 9 },
+    ],
+    ['decision', 'MTG-PL-2025-12-17-VOT-ITM-978310', '2025-12-17', {}],
+    // Term 8 vote items, to 2019-04, carry a second number.
+    ['decision', 'MTG-PL-2018-12-12-VOT-ITM-754013-13', '2018-12-12', {}],
+    ['voters', 'MTG-PL-2018-12-12-VOT-ITM-754013-13', '2018-12-12', { position: 'abstention' }],
+    ['decision', 'MTG-PL-2024-03-12-VOT-ITM-941000', '2024-03-13', {}],
+  ] as const)(
+    'refuses %s decision_id %s, a vote item ID, before HTTP',
+    async (mode, decision_id, sitting_id, extra) => {
+      const fetcher = installToolHttp(() => envelopeResponse(decisionRecords0313));
+      const result = await runToolContract(getPlenaryVotesTool, {
+        mode,
+        sitting_id,
+        decision_id,
+        ...extra,
+      });
+      expectErrorTwin(
+        result,
+        'invalid_filter',
+        "Retry with this value as vote_item_id in mode decisions, which lists that vote item's decisions with their decision_id values.",
+        JsonRpcErrorCode.ValidationError,
+      );
+      const message = `decision_id ${JSON.stringify(decision_id)} is a vote item ID: pass it as vote_item_id. decision_id takes a decision ID, MTG-PL-YYYY-MM-DD-DEC-N, from a decisions row.`;
+      expect(result.structuredContent).toMatchObject({ error: { message } });
+      expect(contractText(result)).toContain(message);
+      expect(fetcher).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    'mtg-pl-2024-03-13-vot-itm-941757',
+    'eli/dl/event/Mtg-Pl-2024-03-13-Vot-Itm-941757',
+    'https://data.europarl.europa.eu/eli/dl/event/mtg-pl-2024-03-13-vot-itm-941757',
+  ])('answers vote_item_id %s as its upper-case ID', async (vote_item_id) => {
+    const fetcher = installToolHttp(() => envelopeResponse(decisionRecords0313));
+    const data = expectSuccessTwin(
+      await runToolContract(getPlenaryVotesTool, { sitting_id: '2024-03-13', vote_item_id }),
+    );
+    expect(data).toMatchObject({
+      decisions: [{ decision_id: 'MTG-PL-2024-03-13-DEC-166051', favor: 523 }],
+      totalCount: 1,
+      appliedFilters: { vote_item_id: 'MTG-PL-2024-03-13-VOT-ITM-941757' },
+    });
+    expect(data).not.toHaveProperty('notice');
+    expect(requestPaths(fetcher)).toEqual([decisionsRoute0313]);
+  });
+
+  it.each(['mtg-pl-2024-03-13-dec-166051', 'eli/dl/event/Mtg-Pl-2024-03-13-Dec-166051'])(
+    'answers decision_id %s as its upper-case ID in decision and voters modes',
+    async (decision_id) => {
+      const fetcher = installToolHttp(() => envelopeResponse(decisionRecords0313));
+      const record = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, {
+          mode: 'decision',
+          sitting_id: '2024-03-13',
+          decision_id,
+        }),
+      );
+      expect(record).toMatchObject({
+        decision_id: 'MTG-PL-2024-03-13-DEC-166051',
+        decision: { decision_id: 'MTG-PL-2024-03-13-DEC-166051', favor: 523 },
+        appliedFilters: { decision_id: 'MTG-PL-2024-03-13-DEC-166051' },
+      });
+      const voters = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, {
+          mode: 'voters',
+          sitting_id: '2024-03-13',
+          decision_id,
+          position: 'favor',
+        }),
+      );
+      expect(voters).toMatchObject({
+        decision_id: 'MTG-PL-2024-03-13-DEC-166051',
+        voters: [{ mep_id: '197448' }, { mep_id: '1892' }, { mep_id: '28226' }],
+        totalCount: 3,
+      });
+      expect(requestPaths(fetcher)).toEqual([decisionsRoute0313, decisionsRoute0313]);
+    },
+  );
+
+  it.each([
+    ['decision_id', 'mtg-pl-2024-03-13-dec-166051', { mode: 'decision' }],
+    ['decision_id', 'mtg-pl-2024-03-13-dec-166051', { mode: 'voters', position: 'favor' }],
+    ['vote_item_id', 'mtg-pl-2024-03-13-vot-itm-941757', {}],
+  ] as const)(
+    'rejects lower-case %s %s dated off sitting_id before HTTP, quoting it as passed',
+    async (parameter, value, extra) => {
+      const fetcher = installToolHttp(() => envelopeResponse(decisionRecords0313));
+      const result = await runToolContract(getPlenaryVotesTool, {
+        sitting_id: '2024-03-12',
+        ...(parameter === 'decision_id' ? { decision_id: value } : { vote_item_id: value }),
+        ...extra,
+      });
+      expectErrorTwin(
+        result,
+        'invalid_filter',
+        `Retry with sitting_id 2024-03-13, the date in ${parameter}.`,
+        JsonRpcErrorCode.ValidationError,
+      );
+      const message = `${parameter} ${JSON.stringify(value)} belongs to the 2024-03-13 sitting, not to sitting_id "2024-03-12"; both must name the same sitting.`;
       expect(result.structuredContent).toMatchObject({ error: { message } });
       expect(contractText(result)).toContain(message);
       expect(fetcher).not.toHaveBeenCalled();

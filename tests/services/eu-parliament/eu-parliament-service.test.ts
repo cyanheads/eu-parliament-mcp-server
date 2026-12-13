@@ -851,6 +851,8 @@ describe('Parliament domain workflows', () => {
     ['adopted_texts', 9990, 20, 10],
     ['procedures', 9900, 1000, 100],
     ['procedures', 9950, 1000, 50],
+    ['procedures', 6600, 5000, 3400],
+    ['procedures', 1, 10000, 9999],
     ['adopted_texts', 9950, 1000, 50],
   ] as const)(
     'narrows a %s page at offset %i and limit %i to the %i results left in the window',
@@ -1136,15 +1138,18 @@ describe('Parliament domain workflows', () => {
     telemetry.add.mockClear();
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => envelopeResponse([]));
     const service = new FreshService({ fetch: fetcher, wait: async () => {} });
-    await service.listProcedures({ limit: 5000 }, context());
+    await service.listProcedures({ limit: 10001 }, context());
     await service.listProcedures({ offset: 9950, limit: 200 }, context());
-    await service.listQuestions({ limit: 1001 }, context());
-    await service.listQuestions({ limit: 300 }, context());
+    await service.listQuestions({ limit: 10001 }, context());
+    await service.listQuestions({ limit: 10000 }, context());
     const clampLogs = info.mock.calls.filter(([message]) => message.startsWith('Limit clamped'));
     expect(clampLogs.map(([message]) => message)).toEqual([
-      'Limit clamped on procedures: requested 5000, effective 1000; later clamps on this collection are counted, not logged.',
-      'Limit clamped on questions: requested 1001, effective 1000; later clamps on this collection are counted, not logged.',
+      'Limit clamped on procedures: requested 10001, effective 10000; later clamps on this collection are counted, not logged.',
+      'Limit clamped on questions: requested 10001, effective 10000; later clamps on this collection are counted, not logged.',
     ]);
+    expect(
+      fetcher.mock.calls.map(([url]) => new URL(String(url)).searchParams.get('limit')),
+    ).toEqual(['10000', '50', '10000', '10000']);
     expect(telemetry.createCounter).toHaveBeenCalledWith(
       'euparl.limit.clamps',
       expect.any(String),
@@ -1953,7 +1958,7 @@ describe('Parliament domain workflows', () => {
       return { ...result.data, enrichment: result.enrichment };
     };
     const repeatOmit =
-      'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role to 100 or fewer, which arrive whole in one request.';
+      'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, current_only, work_type, committee or capacity_role to 100 or fewer, which arrive whole in one request.';
 
     it.each([
       ['no filter', {}, {}, {}],
@@ -1969,6 +1974,14 @@ describe('Parliament domain workflows', () => {
         { 'filter-output': 'awareness-of-conflict' },
         { awareness_of_conflict: true },
       ],
+      [
+        'current_only true',
+        { current_only: true },
+        { 'filter-output': 'current-version' },
+        { current_only: true },
+      ],
+      // false is Parliament's default, every version: nothing sent, nothing echoed.
+      ['current_only false', { current_only: false }, {}, {}],
       [
         'a person/ person_id',
         { person_id: 'person/124867' },
@@ -2168,7 +2181,7 @@ describe('Parliament domain workflows', () => {
         data: {
           reason: 'invalid_filter',
           recovery: {
-            hint: 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role. Restart paging at offset 0 after narrowing.',
+            hint: 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, current_only, work_type, committee or capacity_role. Restart paging at offset 0 after narrowing.',
           },
         },
       });
@@ -2236,6 +2249,279 @@ describe('Parliament domain workflows', () => {
       ]);
       expect(english.enrichment.totalCount).toBe(1);
       expect(english.enrichment).not.toHaveProperty('notice');
+    });
+
+    describe('current_only', () => {
+      /**
+       * `pool` rows up to `size`, each adding what `published` holds for its index, answered in
+       * reverse document_id order per aligned page with `meta.total` (default `size`).
+       */
+      const versioned = (
+        published: Map<number, Record<string, unknown>>,
+        size = pool.length,
+        total = size,
+      ) => {
+        const queries: URLSearchParams[] = [];
+        const fetcher = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+          const query = new URL(String(url)).searchParams;
+          queries.push(query);
+          const offset = Number(query.get('offset'));
+          const data = pool
+            .slice(0, size)
+            .map((id, index) => ({
+              id: `eli/dl/doc/${id}`,
+              identifier: id,
+              title_dcterms: { en: id },
+              ...published.get(index),
+            }))
+            .slice(offset, offset + Number(query.get('limit')))
+            .toReversed();
+          return data.length
+            ? Response.json({ data, meta: { total } })
+            : new Response(null, { status: 204 });
+        });
+        return { fetcher, queries };
+      };
+      const malformed = `Parliament published a malformed document reference "eli/dl/doc/not a document" on ${pool[230]}; the reference was omitted.`;
+      /** Rows of a 250-row set; the caller's window at offset 150 spans the aligned pages at 100 and 200. */
+      const published = new Map<number, Record<string, unknown>>([
+        // Before the window: read on the aligned page, never served.
+        [5, { inverse_previousVersion: [`eli/dl/doc/${pool[6]}`] }],
+        [150, { inverse_previousVersion: [`eli/dl/doc/${pool[151]}`] }],
+        [180, { inverse_previousVersion: `eli/dl/doc/${pool[181]}` }],
+        [205, { inverse_previousVersion: { id: `eli/dl/doc/${pool[206]}` } }],
+        // A replacement published under a malformed identifier is still a replacement.
+        [230, { inverse_previousVersion: ['eli/dl/doc/not a document'] }],
+        // Replacing an earlier declaration is not being replaced.
+        [240, { previousVersion: [`eli/dl/doc/${pool[239]}`] }],
+        // A published-empty relation names no replacement.
+        [249, { inverse_previousVersion: [] }],
+      ]);
+
+      it.each([
+        ['person_id', { person_id: '124867' }, { 'person-id': '124867' }],
+        ['year', { year: 2025 }, { year: '2025' }],
+        ['term', { term: 10 }, { 'parliamentary-term': '10' }],
+        ['title', { title: 'LOISEAU' }, { title: 'LOISEAU', 'search-language': 'en' }],
+        [
+          'related_process_id',
+          { related_process_id: '2025/2074(INI)' },
+          { 'related-process-id': '2025-2074' },
+        ],
+        [
+          'work_type',
+          { work_type: 'MEMBER_DECLARATION_INTEREST_CONFLICT' },
+          { 'work-type': 'MEMBER_DECLARATION_INTEREST_CONFLICT' },
+        ],
+        ['committee', { committee: 'imco' }, { 'body-id': 'IMCO' }],
+        [
+          'capacity_role',
+          { capacity_role: 'RAPPORTEUR_SHADOW_OPINION' },
+          { 'capacity-role': 'RAPPORTEUR_SHADOW_OPINION' },
+        ],
+        ['language', { language: 'FR' }, { language: 'fr' }],
+      ] as const)(
+        'sends filter-output=current-version beside %s in one request',
+        async (_label, input, sent) => {
+          const { fetcher, queries } = declarations(pool.slice(0, 3));
+          const page = await search(fetcher, { ...input, current_only: true });
+          expect(queries).toHaveLength(1);
+          expect(Object.fromEntries(queries[0]!)).toEqual({
+            offset: '0',
+            limit: '100',
+            language: 'en',
+            format: 'application/ld+json',
+            'filter-output': 'current-version',
+            ...sent,
+          });
+          expect(page.enrichment.appliedFilters).toMatchObject({ current_only: true });
+          // No row publishes a replacement.
+          expect(page.enrichment.notice ?? '').not.toContain('current-version filter');
+        },
+      );
+
+      it('counts only the served rows that publish a replacement, in every reference form, across two aligned pages', async () => {
+        const { fetcher, queries } = versioned(published);
+        const page = await search(fetcher, { current_only: true, offset: 150, limit: 100 });
+        expect(page.items.map((row) => row.document_id)).toEqual(pool.slice(150, 250));
+        const rows = z
+          .array(
+            z.object({
+              superseded_by_ids: z.array(z.string()).optional(),
+              previous_version_ids: z.array(z.string()).optional(),
+            }),
+          )
+          .parse(page.items);
+        expect(
+          rows.flatMap((row, index) =>
+            row.superseded_by_ids === undefined ? [] : [[150 + index, row.superseded_by_ids]],
+          ),
+        ).toEqual([
+          [150, [pool[151]]],
+          [180, [pool[181]]],
+          [205, [pool[206]]],
+          [230, []],
+          [249, []],
+        ]);
+        expect(rows[90]?.previous_version_ids).toEqual([pool[239]]);
+        expect(page.enrichment.notice).toBe(
+          `${malformed} Parliament's current-version filter kept 4 declarations on this page that a later declaration replaces; they carry superseded_by_ids and are counted in the total. ${repeatOmit}`,
+        );
+        expect(page.enrichment.totalCount).toBe(250);
+        expect(queries.map((query) => [query.get('offset'), query.get('filter-output')])).toEqual([
+          ['100', 'current-version'],
+          ['200', 'current-version'],
+        ]);
+      });
+
+      it.each([
+        ['omitted', {}],
+        ['false', { current_only: false }],
+      ] as const)(
+        'adds no replaced-row notice with current_only %s, whose set holds every version',
+        async (_label, input) => {
+          const { fetcher, queries } = versioned(published);
+          const page = await search(fetcher, { ...input, offset: 150, limit: 100 });
+          expect(page.items).toHaveLength(100);
+          expect(page.enrichment.notice).toBe(`${malformed} ${repeatOmit}`);
+          expect(page.enrichment.appliedFilters).not.toHaveProperty('current_only');
+          expect(queries.every((query) => !query.has('filter-output'))).toBe(true);
+        },
+      );
+
+      it('counts one replaced declaration in the singular and none on a page without one', async () => {
+        const [replaced, replacing] = supersededDeclarationRows;
+        const one = await search(
+          vi
+            .fn<typeof fetch>()
+            .mockResolvedValue(
+              Response.json({ data: [replaced, replacing, declarationRow], meta: { total: 3 } }),
+            ),
+          { current_only: true },
+        );
+        expect(one.items).toHaveLength(3);
+        expect(one.enrichment.notice).toBe(
+          "Parliament's current-version filter kept 1 declaration on this page that a later declaration replaces; it carries superseded_by_ids and is counted in the total.",
+        );
+        const none = await search(
+          vi
+            .fn<typeof fetch>()
+            .mockResolvedValue(
+              Response.json({ data: [replacing, declarationRow], meta: { total: 2 } }),
+            ),
+          { current_only: true },
+        );
+        expect(none.items).toHaveLength(2);
+        expect(none.enrichment.totalCount).toBe(2);
+        expect(none.enrichment).not.toHaveProperty('notice');
+      });
+
+      it('adds the count beside the capped-total notices, and none on an empty page or one past the end', async () => {
+        const capped = await search(versioned(published, pool.length, 10_000).fetcher, {
+          current_only: true,
+          offset: 0,
+          limit: 20,
+        });
+        expect(capped.enrichment).not.toHaveProperty('totalCount');
+        expect(capped.enrichment.notice).toBe(
+          `Parliament's current-version filter kept 1 declaration on this page that a later declaration replaces; it carries superseded_by_ids and is counted in the total. ${repeatOmit} The upstream total is capped: at least 10000 results match; the exact total is unknown.`,
+        );
+        const empty = await search(versioned(new Map(), 0).fetcher, { current_only: true });
+        expect(empty.enrichment.notice).toBe(
+          'No MEP declarations matched. Remove a named filter, or narrow by person_id, related_process_id, committee or capacity_role; title matches the member name, capacity, committee and procedure a declaration title carries.',
+        );
+        const past = await search(versioned(published, 46).fetcher, {
+          current_only: true,
+          offset: 100,
+        });
+        expect(past.enrichment.notice).toBe(
+          'The page at offset 100 returned no MEP declarations. Restart at offset 0 or return to the previous page.',
+        );
+      });
+
+      it.each([true, false])(
+        'rejects current_only with awareness_of_conflict %s before HTTP, naming both',
+        async (awareness_of_conflict) => {
+          const { fetcher } = declarations(pool.slice(0, 3));
+          await expect(
+            search(fetcher, { current_only: true, awareness_of_conflict, person_id: '124867' }),
+          ).rejects.toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            message:
+              'current_only and awareness_of_conflict cannot be combined with source "mep_declarations": Parliament does not intersect the two filters. Each is accepted without the other.',
+            data: {
+              reason: 'invalid_filter',
+              recovery: {
+                hint: 'Retry with current_only alone, or with awareness_of_conflict alone and set aside the rows whose superseded_by_ids names a replacing declaration.',
+              },
+            },
+          });
+          expect(fetcher).not.toHaveBeenCalled();
+          // current_only false leaves the awareness filter alone.
+          const page = await search(fetcher, { current_only: false, awareness_of_conflict });
+          expect(page.items).toHaveLength(3);
+          expect(
+            new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('filter-output'),
+          ).toBe(awareness_of_conflict ? 'awareness-of-conflict' : 'no-awareness-of-conflict');
+        },
+      );
+
+      it.each(['adopted_texts', 'committee', 'plenary'] as const)(
+        'rejects current_only true with source %s before HTTP and accepts false',
+        async (source) => {
+          const fetcher = vi
+            .fn<typeof fetch>()
+            .mockImplementation(async () => envelopeResponse([]));
+          const service = makeService(fetcher);
+          await expect(
+            service.searchDocuments({ source, current_only: true }, context()),
+          ).rejects.toMatchObject({
+            message: `current_only is accepted only with source "mep_declarations", not with source "${source}".`,
+            data: {
+              reason: 'invalid_filter',
+              recovery: {
+                hint: 'Use source mep_declarations for person_id, awareness_of_conflict, current_only, committee or capacity_role, or remove those filters.',
+              },
+            },
+          });
+          expect(fetcher).not.toHaveBeenCalled();
+          const accepted = await service.searchDocuments(
+            { source, current_only: false },
+            context(),
+          );
+          expect(accepted.enrichment.appliedFilters).not.toHaveProperty('current_only');
+          expect(fetcher).toHaveBeenCalledTimes(1);
+          expect(
+            new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.has('filter-output'),
+          ).toBe(false);
+        },
+      );
+
+      it('rejects current_only true in mode get before HTTP and accepts false', async () => {
+        const fetcher = vi
+          .fn<typeof fetch>()
+          .mockImplementation(async () => new Response(null, { status: 204 }));
+        const service = makeService(fetcher);
+        const id = 'DCI-124867-2026-02-27-538194';
+        await expect(
+          service.searchDocuments({ mode: 'get', document_id: id, current_only: true }, context()),
+        ).rejects.toMatchObject({
+          message: 'current_only is not supported in this mode.',
+          data: {
+            reason: 'invalid_mode_fields',
+            recovery: { hint: 'Remove current_only, or select a mode that accepts current_only.' },
+          },
+        });
+        expect(fetcher).not.toHaveBeenCalled();
+        const accepted = await service.searchDocuments(
+          { mode: 'get', document_id: id, current_only: false },
+          context(),
+        );
+        expect(accepted.data).toMatchObject({ mode: 'get', found: false });
+        expect(fetcher.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
+          `/api/v2/documents/${id}`,
+        ]);
+      });
     });
 
     describe('document get', () => {

@@ -446,6 +446,40 @@ describe('Parliament noun schemas', () => {
     ).toBe(false);
   });
 
+  it('keeps the parent events of a speech and the parent item of each recording document', () => {
+    /** MTG-PL-2026-04-28-OTH-2017073824349 as published on 2026-12-13, trimmed: a joint-debate speech. */
+    const recording = {
+      id: 'eli/dl/doc/CRE-10-2026-04-28-OTH-2017073824349',
+      type: 'WorkSubdivision',
+      is_part_of: 'eli/dl/doc/CRE-10-2026-04-28-ITM-012',
+      numbering: 187,
+    };
+    const parents = [
+      'eli/dl/event/MTG-PL-2026-04-28-PVCRE-ITM-11',
+      'eli/dl/event/MTG-PL-2026-04-28-PVCRE-ITM-12',
+    ];
+    const parsed = speechSchema.parse({
+      id: 'eli/dl/event/MTG-PL-2026-04-28-OTH-2017073824349',
+      recorded_in_a_realization_of: [recording, 'eli/dl/doc/CRE-10-2026-04-28-OTH-BARE'],
+      inverse_consists_of: parents,
+    });
+    expect(parsed.inverse_consists_of).toEqual(parents);
+    expect(parsed.recorded_in_a_realization_of).toEqual([
+      { id: recording.id, is_part_of: recording.is_part_of },
+      'eli/dl/doc/CRE-10-2026-04-28-OTH-BARE',
+    ]);
+    expect(
+      speechSchema.parse({
+        id: 'eli/dl/event/MTG-PL-2025-02-13-PVCRE-CHA-5',
+        recorded_in_a_realization_of: { id: recording.id, is_part_of: [{ id: 'eli/dl/doc/A' }] },
+        inverse_consists_of: { id: 'eli/dl/event/MTG-PL-2025-02-13' },
+      }),
+    ).toMatchObject({
+      recorded_in_a_realization_of: { is_part_of: [{ id: 'eli/dl/doc/A' }] },
+      inverse_consists_of: { id: 'eli/dl/event/MTG-PL-2025-02-13' },
+    });
+  });
+
   it('keeps question roles published as a string or an array, original languages and alternative titles', () => {
     const parsed = questionSchema.parse({
       id: 'eli/dl/doc/E-8-2017-000005',
@@ -554,5 +588,53 @@ describe('published activity types', () => {
 
   it.each(readers)('rejects an empty activity-type array on a %s', (_name, read) => {
     expect(() => read([])).toThrow();
+  });
+});
+
+describe('published participation roles', () => {
+  /**
+   * `participation_role` of participation 2025-0210-NMSR-58766-2025-01-16 as /procedures/2025-0210
+   * embeds it on 2026-12-13: two shadow nominations under one participation ID.
+   */
+  const several = ['def/ep-roles/RAPPORTEUR_SHADOW_OPINION', 'def/ep-roles/RAPPORTEUR_SHADOW'];
+  const participation = (role: unknown) => ({
+    id: 'eli/dl/participation/P-1',
+    participation_role: role,
+  });
+  /** Every schema that reads `participation_role` through the shared participation noun. */
+  const readers: [string, (role: unknown) => unknown][] = [
+    [
+      'procedure participation',
+      (role) =>
+        [
+          procedureSchema.parse({
+            id: 'eli/dl/proc/2025-0210',
+            had_participation: [participation(role)],
+          }).had_participation,
+        ].flat()[0]?.participation_role,
+    ],
+    [
+      'singleton speech participation',
+      (role) =>
+        [
+          speechSchema.parse({ id: 'eli/dl/event/S-1', had_participation: participation(role) })
+            .had_participation,
+        ].flat()[0]?.participation_role,
+    ],
+  ];
+
+  it.each(readers)('reads one role on a %s as published', (_name, read) => {
+    expect(read('def/ep-roles/SPEAKER')).toBe('def/ep-roles/SPEAKER');
+    expect(read(undefined)).toBeUndefined();
+  });
+
+  it.each(readers)('reads several roles on a %s verbatim, in published order', (_name, read) => {
+    expect(read(several)).toEqual(several);
+    expect(read(several.toReversed())).toEqual(several.toReversed());
+  });
+
+  it.each(readers)('rejects an empty or non-string role array on a %s', (_name, read) => {
+    expect(() => read([])).toThrow();
+    expect(() => read([several[0], 5])).toThrow();
   });
 });

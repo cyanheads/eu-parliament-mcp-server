@@ -333,37 +333,53 @@ describe('euparl_list_questions contract', () => {
   });
 
   it('renders cap disclosure, second page, and offset beyond the end', async () => {
-    installToolHttp((url) =>
-      envelopeResponse(url.searchParams.get('offset') === '0' ? page(1, 1000) : []),
+    const fetcher = installToolHttp((url) =>
+      envelopeResponse(url.searchParams.get('offset') === '0' ? page(1, 10000) : []),
     );
     const first = expectSuccessTwin(
-      await runToolContract(listQuestionsTool, { limit: 1001, work_type: '', language: ' ' }),
+      await runToolContract(listQuestionsTool, { limit: 10001, work_type: '', language: ' ' }),
     );
     expect(first).toMatchObject({
-      page: { next_offset: 1000, limit: 1000 },
+      page: { next_offset: 10000, limit: 10000 },
       truncated: true,
-      shown: 1000,
-      cap: 1000,
+      shown: 10000,
+      cap: 10000,
     });
     expect(first.notice).toBe(
-      'Requested limit normalized to the effective maximum of 1000 questions. Continue with offset 1000.',
+      'Requested limit normalized to the effective maximum of 10000 questions. Continue with offset 10000.',
     );
+    expect(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('limit')).toBe('10000');
     expect(
-      expectSuccessTwin(await runToolContract(listQuestionsTool, { offset: 1000 })),
+      expectSuccessTwin(await runToolContract(listQuestionsTool, { offset: 10000 })),
     ).toMatchObject({
       items: [],
-      page: { offset: 1000, has_more: false },
+      page: { offset: 10000, returned: 0, has_more: false },
       notice:
-        'The page at offset 1000 returned no questions. Restart at offset 0 or return to the previous page.',
+        'The page at offset 10000 returned no questions. Restart at offset 0 or return to the previous page.',
     });
+  });
+
+  it('lists a whole year of 9465 questions in one call at limit 10000 on both surfaces', async () => {
+    const fetcher = installToolHttp(() =>
+      Response.json({ data: page(1, 9465), meta: { total: 9465 } }),
+    );
+    const result = await runToolContract(listQuestionsTool, { year: 2016, limit: 10000 });
+    const data = expectSuccessTwin(result);
+    expect(data.items).toHaveLength(9465);
+    expect(data).toMatchObject({
+      page: { offset: 0, limit: 10000, returned: 9465, has_more: false },
+      totalCount: 9465,
+    });
+    expect(data).not.toHaveProperty('notice');
+    expect(data).not.toHaveProperty('truncated');
+    expect(data.page).not.toHaveProperty('next_offset');
+    const text = contractText(result);
+    expect(text).toContain('result.items[9464].question_id: ` "E-10-2025-009465" `');
+    expect(text).not.toContain('Requested limit normalized');
+    expect(fetcher).toHaveBeenCalledTimes(1);
     expect(
-      expectSuccessTwin(await runToolContract(listQuestionsTool, { offset: 1000 })),
-    ).toMatchObject({
-      items: [],
-      page: { offset: 1000, returned: 0, has_more: false },
-      notice:
-        'The page at offset 1000 returned no questions. Restart at offset 0 or return to the previous page.',
-    });
+      Object.fromEntries(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams),
+    ).toMatchObject({ year: '2016', offset: '0', limit: '10000' });
   });
 
   it('keeps the no-match guidance for an empty list at offset 0', async () => {

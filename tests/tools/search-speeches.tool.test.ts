@@ -371,12 +371,17 @@ describe('euparl_search_speeches contract', () => {
     });
   });
 
-  it('follows a speech through its fileless subdivision to parent document files', async () => {
+  it("follows a speech's parent document to its files without reading the fileless subdivision", async () => {
     const fetcher = installToolHttp((url) => {
-      if (url.pathname.endsWith('/speeches/SPEECH-1')) return envelopeResponse([speech]);
-      if (url.pathname.endsWith('/documents/SUBDIVISION-1'))
+      if (url.pathname.endsWith('/speeches/SPEECH-1'))
         return envelopeResponse([
-          { id: 'eli/dl/doc/SUBDIVISION-1', is_part_of: 'eli/dl/doc/AFCO-AD-900001' },
+          {
+            ...speech,
+            recorded_in_a_realization_of: {
+              id: 'eli/dl/doc/SUBDIVISION-1',
+              is_part_of: 'eli/dl/doc/AFCO-AD-900001',
+            },
+          },
         ]);
       if (url.pathname.endsWith('/documents/AFCO-AD-900001'))
         return envelopeResponse([documentRecord]);
@@ -392,13 +397,11 @@ describe('euparl_search_speeches contract', () => {
     );
     expect(first).toMatchObject({
       found: true,
-      speech: { document_ids: ['SUBDIVISION-1'], title: { language: 'fr', value: label } },
-    });
-    const child = expectSuccessTwin(
-      await runToolContract(searchDocumentsTool, { mode: 'get', document_id: 'SUBDIVISION-1' }),
-    );
-    expect(child).toMatchObject({
-      document: { links: [], parent_document_ids: ['AFCO-AD-900001'] },
+      speech: {
+        document_ids: ['SUBDIVISION-1'],
+        parent_document_ids: ['AFCO-AD-900001'],
+        title: { language: 'fr', value: label },
+      },
     });
     const parent = expectSuccessTwin(
       await runToolContract(searchDocumentsTool, { mode: 'get', document_id: 'AFCO-AD-900001' }),
@@ -414,7 +417,7 @@ describe('euparl_search_speeches contract', () => {
       },
     });
     expect(parent).not.toHaveProperty('notice');
-    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(fetcher).toHaveBeenCalledTimes(3);
   });
 
   it('accepts singleton participation and preserves sparse metadata without a transcript', async () => {
@@ -450,6 +453,8 @@ describe('euparl_search_speeches contract', () => {
         speech_id: 'S1',
         participants: [{ person_ids: ['42'] }],
         document_ids: [],
+        parent_event_ids: [],
+        parent_document_ids: [],
         original_languages: [],
         source_url: 'https://data.europarl.europa.eu/eli/dl/event/S1',
       },
@@ -457,6 +462,8 @@ describe('euparl_search_speeches contract', () => {
         speech_id: 'S2',
         participants: [],
         document_ids: [],
+        parent_event_ids: [],
+        parent_document_ids: [],
         original_languages: [],
         source_url: 'https://data.europarl.europa.eu/eli/dl/event/S2',
       },
@@ -805,6 +812,8 @@ describe('euparl_search_speeches include_text', () => {
         activity_type: 'def/ep-activities/MEETING_NAME_CHAIR',
         participants: [],
         document_ids: ['CRE-PL-2025-03-11-PVCRE-CHA-1'],
+        parent_event_ids: [],
+        parent_document_ids: [],
         original_languages: [],
         language_tags: ['en'],
         text: { value: 'IN THE CHAIR: ROBERTA METSOLA\n\nPresident', language: 'en' },
@@ -816,6 +825,8 @@ describe('euparl_search_speeches include_text', () => {
         activity_type: 'def/ep-activities/MEETING_NAME_CHAIR',
         participants: [],
         document_ids: [],
+        parent_event_ids: [],
+        parent_document_ids: [],
         original_languages: [],
         source_url: 'https://data.europarl.europa.eu/eli/dl/event/MTG-PL-2021-07-05-PVCRE-CHA-1',
       },
@@ -1305,6 +1316,109 @@ describe('euparl_search_speeches activity types', () => {
     expect(data.speech).not.toHaveProperty('activity_type');
     expect(contractText(wire)).toContain(
       'result.speech.activity_type_values[1]: ` "def/ep-activities/VOTE_EXPLANATION_ORAL" `',
+    );
+  });
+});
+
+describe('euparl_search_speeches parents and participation roles', () => {
+  /** MTG-PL-2026-04-28-OTH-2017073824349 as published on 2026-12-13, trimmed: a joint-debate speech. */
+  const jointDebate = {
+    ...spoken('MTG-PL-2026-04-28-OTH-2017073824349', {
+      label: { en: 'Discharge 2024 (joint debate)' },
+      languages: ['HUN'],
+    }),
+    recorded_in_a_realization_of: [
+      {
+        id: 'eli/dl/doc/CRE-10-2026-04-28-OTH-2017073824349',
+        type: 'WorkSubdivision',
+        is_part_of: 'eli/dl/doc/CRE-10-2026-04-28-ITM-012',
+        originalLanguage: [`${authority}HUN`],
+      },
+    ],
+    inverse_consists_of: [
+      'eli/dl/event/MTG-PL-2026-04-28-PVCRE-ITM-11',
+      'eli/dl/event/MTG-PL-2026-04-28-PVCRE-ITM-12',
+    ],
+  };
+  /** MTG-PL-2025-02-13-OTH- as published: a proceeding activity naming no parent or recording. */
+  const unlinked = {
+    id: 'eli/dl/event/MTG-PL-2025-02-13-OTH-',
+    activity_id: 'MTG-PL-2025-02-13-OTH-',
+    activity_date: '2025-02-13',
+    had_activity_type: 'def/ep-activities/PROCEEDING_ACTIVITY',
+  };
+
+  it('returns every row with its parent events and transcript items on both surfaces, empty when unpublished', async () => {
+    installToolHttp(() => envelopeResponse([jointDebate, unlinked]));
+    const wire = await runToolContract(searchSpeechesTool, { sitting_date: '2026-04-28' });
+    const data = expectSuccessTwin(wire);
+    expect(data.items).toMatchObject([
+      {
+        speech_id: 'MTG-PL-2026-04-28-OTH-2017073824349',
+        document_ids: ['CRE-10-2026-04-28-OTH-2017073824349'],
+        parent_event_ids: ['MTG-PL-2026-04-28-PVCRE-ITM-11', 'MTG-PL-2026-04-28-PVCRE-ITM-12'],
+        parent_document_ids: ['CRE-10-2026-04-28-ITM-012'],
+        original_languages: ['hu'],
+      },
+      {
+        speech_id: 'MTG-PL-2025-02-13-OTH-',
+        document_ids: [],
+        parent_event_ids: [],
+        parent_document_ids: [],
+      },
+    ]);
+    const text = contractText(wire);
+    expect(text).toContain(
+      'result.items[0].parent_event_ids[1]: ` "MTG-PL-2026-04-28-PVCRE-ITM-12" `\n\nresult.items[0].parent_document_ids[0]: ` "CRE-10-2026-04-28-ITM-012" `',
+    );
+    expect(text).toContain(
+      'result.items[1].parent_event_ids: []\n\nresult.items[1].parent_document_ids: []',
+    );
+    expect(data).not.toHaveProperty('notice');
+  });
+
+  it('keeps the parents and sorts several roles into role_values on a speech read with its text', async () => {
+    installToolHttp(() =>
+      envelopeResponse([
+        {
+          ...benifei,
+          had_participation: {
+            ...benifei.had_participation,
+            participation_role: ['def/ep-roles/SPEAKER', 'def/ep-roles/RAPPORTEUR'],
+          },
+          recorded_in_a_realization_of: benifei.recorded_in_a_realization_of.map((recording) => ({
+            ...recording,
+            is_part_of: 'eli/dl/doc/CRE-9-2024-03-12-ITM-012',
+          })),
+          inverse_consists_of: ['eli/dl/event/MTG-PL-2024-03-12-PVCRE-ITM-12'],
+        },
+      ]),
+    );
+    const wire = await runToolContract(searchSpeechesTool, {
+      mode: 'get',
+      speech_id: 'MTG-PL-2024-03-12-OTH-22050000',
+      include_text: true,
+    });
+    const data = expectSuccessTwin(wire);
+    expect(data.speech).toMatchObject({
+      participants: [
+        {
+          person_ids: ['124867'],
+          role_values: ['def/ep-roles/RAPPORTEUR', 'def/ep-roles/SPEAKER'],
+        },
+      ],
+      document_ids: ['CRE-9-2024-03-12-OTH-22050000'],
+      parent_event_ids: ['MTG-PL-2024-03-12-PVCRE-ITM-12'],
+      parent_document_ids: ['CRE-9-2024-03-12-ITM-012'],
+      text: { value: benifeiParagraphs.join('\n\n'), language: 'en' },
+    });
+    expect(data.speech).not.toHaveProperty('participants.0.role');
+    const text = contractText(wire);
+    expect(text).toContain(
+      'result.speech.participants[0].role_values[0]: ` "def/ep-roles/RAPPORTEUR" `\n\nresult.speech.participants[0].role_values[1]: ` "def/ep-roles/SPEAKER" `',
+    );
+    expect(text).toContain(
+      'result.speech.parent_event_ids[0]: ` "MTG-PL-2024-03-12-PVCRE-ITM-12" `\n\nresult.speech.parent_document_ids[0]: ` "CRE-9-2024-03-12-ITM-012" `',
     );
   });
 });

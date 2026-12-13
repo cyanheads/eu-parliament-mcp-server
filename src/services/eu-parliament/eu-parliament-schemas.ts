@@ -8,8 +8,8 @@ import { z } from 'zod';
 const localizedSchema = z.record(z.string(), z.string());
 /**
  * A literal Parliament publishes as a string or as an array of several values, an RDF set whose
- * order carries no meaning: a document's file date and size, its same-language titles, and the
- * activity types of some minutes items.
+ * order carries no meaning: a document's file date and size, its same-language titles, the
+ * activity types of some minutes items, and the roles of a participation holding two nominations.
  */
 const multiValuedLiteralSchema = z.union([z.string(), z.tuple([z.string()], z.string())]);
 /** A document title map whose languages may each publish several titles. */
@@ -40,13 +40,17 @@ function foldActivityDate<T extends ActivityDated>(raw: T): Omit<T, 'eli-dl:acti
   const date = raw.activity_date ?? typed?.['@value'].slice(0, 10);
   return date === undefined ? rest : { ...rest, activity_date: date };
 }
-/** Participation may be a singleton object on speech records. */
+/**
+ * Participation may be a singleton object on speech records. A role is one string or several: a
+ * shadow-rapporteur participation ID names no committee, so two nominations of one member on one
+ * date publish as one participation with both roles (2025-0210-NMSR-58766-2025-01-16).
+ */
 const participationSchema = z
   .object({
     id: z.string(),
     had_participant_person: referencesSchema,
     had_participant_organization: referencesSchema,
-    participation_role: z.string().optional(),
+    participation_role: multiValuedLiteralSchema.optional(),
     ...activityDateFields,
     occured_at_stage: z.string().optional(),
     politicalGroup: z.string().optional(),
@@ -296,8 +300,8 @@ const activityFields = {
   had_activity_type: activityTypeSchema,
 };
 /**
- * A recording document names its original languages; with `include-output=xml_fragment` it also
- * embeds the spoken text as XML keyed by language.
+ * A recording document names its original languages and the transcript item it is part of; with
+ * `include-output=xml_fragment` it also embeds the spoken text as XML keyed by language.
  */
 const recordingSchema = z.union([
   z.string(),
@@ -305,14 +309,19 @@ const recordingSchema = z.union([
     id: z.string(),
     originalLanguage: languagesSchema,
     'api:xmlFragment': localizedSchema.optional(),
+    is_part_of: referencesSchema,
   }),
 ]);
-/** Speech labels are not transcripts; spoken text arrives only in requested fragments. */
+/**
+ * Speech labels are not transcripts; spoken text arrives only in requested fragments.
+ * `inverse_consists_of` names the parent minutes items, and on chair rows the sitting.
+ */
 export const speechSchema = z
   .object({
     ...activityFields,
     had_participation: participationsSchema,
     recorded_in_a_realization_of: z.union([recordingSchema, z.array(recordingSchema)]).optional(),
+    inverse_consists_of: referencesSchema,
   })
   .transform(foldActivityDate);
 /** Sitting discovery uses the source activity identity. */

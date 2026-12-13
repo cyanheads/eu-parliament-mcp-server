@@ -151,6 +151,8 @@ export interface DocumentsInput extends Paging {
   awareness_of_conflict?: boolean;
   capacity_role?: string;
   committee?: string;
+  /** Parliament's current-version filter; `false` is its default, every version, not a filter. */
+  current_only?: boolean;
   document_id?: string;
   mode?: 'search' | 'get';
   order?: 'relevance' | 'sorted';
@@ -473,13 +475,15 @@ const sourceFilters = {
   related_process_id: adoptedTextsAndDeclarations,
   person_id: declarationsOnly,
   awareness_of_conflict: declarationsOnly,
+  current_only: declarationsOnly,
   committee: declarationsOnly,
   capacity_role: declarationsOnly,
 } as const satisfies Partial<Record<keyof DocumentsInput, readonly DocumentSource[]>>;
 /**
  * Rejects the filters `source` does not accept, naming each with the sources that take it, grouped
  * by those sources in input order; the hint routes each to one. `awareness_of_conflict: false` is
- * a filter value, which `meaningful` reads as unset.
+ * a filter value, which `meaningful` reads as unset; `current_only: false` sends nothing, so it
+ * passes with every source.
  */
 function rejectMisplacedFilters(input: DocumentsInput, source: DocumentSource): void {
   const misplaced = (Object.keys(sourceFilters) as (keyof typeof sourceFilters)[]).filter(
@@ -504,7 +508,7 @@ function rejectMisplacedFilters(input: DocumentsInput, source: DocumentSource): 
       : []),
     ...(misplaced.some((key) => sourceFilters[key] === declarationsOnly)
       ? [
-          'Use source mep_declarations for person_id, awareness_of_conflict, committee or capacity_role, or remove those filters.',
+          'Use source mep_declarations for person_id, awareness_of_conflict, current_only, committee or capacity_role, or remove those filters.',
         ]
       : []),
   ];
@@ -622,6 +626,43 @@ function decisionsUnmatched(
   return decisions.some((decision) => decision.vote_item_ids.length > 0)
     ? "No decisions matched document_id in the complete sitting. A vote can decide on no document: pass the procedure's PLENARY_VOTE_RESULTS event id as vote_item_id, or remove document_id to inspect all published decisions."
     : 'No decisions matched document_id in the complete sitting. Remove document_id to inspect all published decisions.';
+}
+/**
+ * Each sitting-event parameter: the next call for its values, and the other parameter's whole ID
+ * it refuses. A `-DEC-` or `-VOT-ITM-` substring marks no kind: procedure decision events
+ * (`2021-0106-DEC-DCPL-2024-03-13`) and roll-call, split and separate-vote requests
+ * (`MTG-PL-2024-03-13-VOT-ITM-941726-RCV-2`) are neither.
+ */
+const sittingEventParameters = {
+  vote_item_id: {
+    hint: 'Call euparl_get_plenary_votes with mode vote_items and the same sitting_id for vote_item_id values.',
+    refuses: /^MTG-PL-\d{4}-\d{2}-\d{2}-DEC-\d+$/,
+    refusal:
+      "is a decision ID: pass it as decision_id. vote_item_id takes a vote item ID, MTG-PL-YYYY-MM-DD-VOT-ITM-N, from a vote_items row, a decision's vote_item_ids or a procedure's PLENARY_VOTE_RESULTS event.",
+    refusalHint:
+      'Retry with this value as decision_id in mode decision or voters, or call euparl_get_plenary_votes with mode decisions and the same sitting_id to list decisions with their vote_item_ids.',
+  },
+  decision_id: {
+    hint: 'Call euparl_get_plenary_votes with mode decisions and the same sitting_id for decision_id values.',
+    // Term 8 vote items, to 2019-04, carry a second number (…-VOT-ITM-754013-13).
+    refuses: /^MTG-PL-\d{4}-\d{2}-\d{2}-VOT-ITM-\d+(?:-\d+)?$/,
+    refusal:
+      'is a vote item ID: pass it as vote_item_id. decision_id takes a decision ID, MTG-PL-YYYY-MM-DD-DEC-N, from a decisions row.',
+    refusalHint:
+      "Retry with this value as vote_item_id in mode decisions, which lists that vote item's decisions with their decision_id values.",
+  },
+} as const;
+/**
+ * A caller's vote_item_id or decision_id, folded to upper case like every sitting event ID
+ * Parliament publishes. The other parameter's ID is refused before any read, where it could only
+ * download the whole sitting and answer as an absent vote.
+ */
+function sittingEventInput(value: string, parameter: keyof typeof sittingEventParameters): string {
+  const { hint, refuses, refusal, refusalHint } = sittingEventParameters[parameter];
+  const id = canonicalId(value, 'activity', { parameter, hint }).toUpperCase();
+  if (refuses.test(id))
+    invalidFilter(`${parameter} ${JSON.stringify(value)} ${refusal}`, refusalHint);
+  return id;
 }
 /**
  * A sitting's vote items in published order, without the roll-call, split and separate-vote
@@ -891,7 +932,8 @@ export class EuParliamentService {
    * and skip rows across calls. A `process_type` set fits inside the 10000-result window, so it is
    * acquired whole in one request and paged locally in `procedure_id` order; its snapshot is
    * optional because that order is deterministic for an unchanged set. Unfiltered listings exceed
-   * the window, so they keep upstream paging and disclose the overlap.
+   * the window, so they keep upstream paging and disclose the overlap; one cap-sized page at offset
+   * 0 reads the whole window from one ordering.
    */
   async listProcedures(input: ProceduresInput, ctx: ServiceContext) {
     const operation = this.client.operation(ctx.signal);
@@ -919,7 +961,7 @@ export class EuParliamentService {
       if (!items.length) notices.push(emptyNotice(paging.offset, 'procedures', noMatches));
       const paged = searchPage(items.length, paging, response.total, notices, narrowing);
       notices.push(
-        'Parliament serves each page of the unfiltered procedure listing from one of two orderings, so pages reached through next_offset can repeat some procedures and omit others. Set process_type for a complete walk in procedure_id order.',
+        `Parliament serves each page of the unfiltered procedure listing from one of two orderings, so pages reached through next_offset can repeat some procedures and omit others; one call with limit ${searchResultWindow} at offset 0 reads the ${searchResultWindow}-result window from one ordering. Set process_type for a complete walk in procedure_id order.`,
       );
       return result({ items, page: paged.page }, filters, notices, paged.total);
     }
@@ -1109,6 +1151,7 @@ export class EuParliamentService {
           'related_process_id',
           'person_id',
           'awareness_of_conflict',
+          'current_only',
           'committee',
           'capacity_role',
         ],
@@ -1160,7 +1203,7 @@ export class EuParliamentService {
       );
     const narrowing =
       source === 'mep_declarations'
-        ? 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role.'
+        ? 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, current_only, work_type, committee or capacity_role.'
         : 'Narrow text, title, year, term, work_type, sitting dates or related_process_id.';
     if (windowed) searchWindow(paging, `${narrowing} ${restartAfterNarrowing}`);
     dates(input);
@@ -1169,6 +1212,16 @@ export class EuParliamentService {
       invalidFilter(
         'term and person_id cannot be combined with source "mep_declarations": Parliament matches no declaration for a member within a parliamentary term. Each is accepted without the other.',
         "Remove term and narrow the member's declarations by year, or remove person_id to list the term's declarations.",
+      );
+    // Parliament never intersects filter-output values; current-version first answers its whole set.
+    if (
+      source === 'mep_declarations' &&
+      input.current_only &&
+      input.awareness_of_conflict !== undefined
+    )
+      invalidFilter(
+        'current_only and awareness_of_conflict cannot be combined with source "mep_declarations": Parliament does not intersect the two filters. Each is accepted without the other.',
+        'Retry with current_only alone, or with awareness_of_conflict alone and set aside the rows whose superseded_by_ids names a replacing declaration.',
       );
     if (source === 'committee' && input.year !== undefined)
       invalidFilter(
@@ -1211,6 +1264,7 @@ export class EuParliamentService {
       ...field('related_process_id', related_process_id),
       ...field('person_id', person_id),
       ...field('awareness_of_conflict', input.awareness_of_conflict),
+      ...field('current_only', input.current_only || undefined),
       ...field('committee', committee),
       ...field('capacity_role', capacity_role),
     };
@@ -1236,8 +1290,9 @@ export class EuParliamentService {
         'person-id': person_id,
         'body-id': committee,
         'capacity-role': capacity_role,
-        'filter-output':
-          input.awareness_of_conflict === undefined
+        'filter-output': input.current_only
+          ? 'current-version'
+          : input.awareness_of_conflict === undefined
             ? undefined
             : input.awareness_of_conflict
               ? 'awareness-of-conflict'
@@ -1249,7 +1304,7 @@ export class EuParliamentService {
       source === 'adopted_texts'
         ? await this.adoptedTextRows(query, order, paging, operation, notices)
         : source === 'mep_declarations'
-          ? await this.declarationRows(query, paging, operation, notices)
+          ? await this.declarationRows(query, !!input.current_only, paging, operation, notices)
           : await this.client
               .get(documentEndpoints[source], query, documentSchema, operation)
               .then((response) => ({
@@ -1332,10 +1387,14 @@ export class EuParliamentService {
    * MEP declaration rows in the requested language. Parliament ignores sort-by and orders a set of
    * more than 100 differently with each request geometry, so every call reads aligned 100-row pages
    * sorted by document_id: a set of 100 or fewer arrives whole in one request, and a larger one is
-   * disclosed as able to repeat and omit declarations across pages.
+   * disclosed as able to repeat and omit declarations across pages. Parliament's current-version
+   * set (`currentOnly`) still holds some declarations a later one replaces; the served rows that
+   * publish a replacement are counted, not dropped, since a local drop past one aligned page would
+   * leave the total counting them and pages short.
    */
   private async declarationRows(
     query: Record<string, string | number | undefined>,
+    currentOnly: boolean,
     paging: PageWindow & { language: string },
     operation: Operation,
     notices: string[],
@@ -1352,10 +1411,18 @@ export class EuParliamentService {
       normalizeDeclarationRow(raw, paging.language, notices),
     );
     untitledNotice(items, paging.language, 'declaration', notices);
+    // A published replacement counts even when its malformed identifier left superseded_by_ids empty.
+    const replaced = currentOnly
+      ? response.data.filter((raw) => references(raw.inverse_previousVersion).length > 0).length
+      : 0;
+    if (replaced)
+      notices.push(
+        `Parliament's current-version filter kept ${plural(replaced, 'declaration')} on this page that a later declaration replaces; ${replaced === 1 ? 'it carries superseded_by_ids and is' : 'they carry superseded_by_ids and are'} counted in the total.`,
+      );
     // An unknown total counts only behind a full aligned page: a 204 past the end carries none.
     if (response.total === undefined ? items.length > 0 : response.total > alignedPageSize)
       notices.push(
-        'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role to 100 or fewer, which arrive whole in one request.',
+        'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, current_only, work_type, committee or capacity_role to 100 or fewer, which arrive whole in one request.',
       );
     return { items, total: response.total };
   }
@@ -2091,10 +2158,7 @@ export class EuParliamentService {
       ? documentInputIds(input.document_id)[0]
       : undefined;
     const vote_item_id = input.vote_item_id?.trim()
-      ? canonicalId(input.vote_item_id, 'activity', {
-          parameter: 'vote_item_id',
-          hint: 'Call euparl_get_plenary_votes with mode vote_items and the same sitting_id for vote_item_id values.',
-        })
+      ? sittingEventInput(input.vote_item_id, 'vote_item_id')
       : undefined;
     const mep_id = input.mep_id?.trim()
       ? canonicalId(input.mep_id, 'person', personInput('mep_id'))
@@ -2249,10 +2313,7 @@ export class EuParliamentService {
     const decision_id =
       mode === 'decisions'
         ? undefined
-        : canonicalId(required(input.decision_id, 'decision_id'), 'activity', {
-            parameter: 'decision_id',
-            hint: 'Call euparl_get_plenary_votes with mode decisions and the same sitting_id for decision_id values.',
-          });
+        : sittingEventInput(required(input.decision_id, 'decision_id'), 'decision_id');
     // Like a vote item, a decision names its sitting: a mismatch could only fail decision_not_found.
     const decisionDate = decision_id?.match(/^MTG-PL-(\d{4}-\d{2}-\d{2})-/)?.[1];
     if (decisionDate !== undefined && decisionDate !== sittingDate)

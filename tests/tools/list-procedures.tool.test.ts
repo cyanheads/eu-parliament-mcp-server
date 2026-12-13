@@ -2,6 +2,7 @@
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { initServerConfig } from '../../src/config/server-config.js';
 import { listProceduresTool } from '../../src/mcp-server/tools/definitions/list-procedures.tool.js';
 import {
   contractText,
@@ -21,7 +22,9 @@ const snapshotHint =
 const stalledHint =
   'Retry the same euparl tool call later; do not treat an incomplete lookup as a complete result.';
 const orderingNotice =
-  'Parliament serves each page of the unfiltered procedure listing from one of two orderings, so pages reached through next_offset can repeat some procedures and omit others. Set process_type for a complete walk in procedure_id order.';
+  'Parliament serves each page of the unfiltered procedure listing from one of two orderings, so pages reached through next_offset can repeat some procedures and omit others; one call with limit 10000 at offset 0 reads the 10000-result window from one ordering. Set process_type for a complete walk in procedure_id order.';
+const windowNotices =
+  'The upstream total is capped: at least 10000 results match; the exact total is unknown. The 10000-result search window is exhausted; further matches cannot be ruled out. Narrow process_type to retrieve a smaller procedure set.';
 /** Upstream procedure page honoring the requested offset and limit, total past the window. */
 const procedurePage = (url: URL) => {
   const offset = Number(url.searchParams.get('offset'));
@@ -105,6 +108,80 @@ describe('euparl_list_procedures contract', () => {
       );
     },
   );
+  it('reads the 10000-result window in one request at limit 10000 on both surfaces', async () => {
+    const fetcher = installToolHttp(procedurePage);
+    const result = await runToolContract(listProceduresTool, { limit: 10000 });
+    const data = expectSuccessTwin(result);
+    expect(data.items).toHaveLength(10000);
+    expect(data).toMatchObject({
+      truncated: true,
+      shown: 10000,
+      cap: 10000,
+      page: { offset: 0, limit: 10000, returned: 10000, has_more: true },
+      notice: `${windowNotices} ${orderingNotice}`,
+    });
+    expect(data.page).not.toHaveProperty('next_offset');
+    expect(data).not.toHaveProperty('totalCount');
+    const text = contractText(result);
+    expect(text).toContain('result.items[9999].procedure_id: ` "2025-9999" `');
+    expect(text).not.toContain('result.items[10000]');
+    expect(text).not.toContain('Continue with offset');
+    expect(fetcher.mock.calls.map(([url]) => [...new URL(String(url)).searchParams])).toEqual([
+      [
+        ['offset', '0'],
+        ['limit', '10000'],
+        ['format', 'application/ld+json'],
+      ],
+    ]);
+  });
+  it.each([10001, 1e100])(
+    'narrows limit %d at offset 0 to the 10000-procedure cap with a notice',
+    async (limit) => {
+      const fetcher = installToolHttp(procedurePage);
+      const data = expectSuccessTwin(await runToolContract(listProceduresTool, { limit }));
+      expect(data).toMatchObject({
+        page: { offset: 0, limit: 10000, returned: 10000, has_more: true },
+        notice: `Requested limit normalized to the effective maximum of 10000 procedures. ${windowNotices} ${orderingNotice}`,
+      });
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('limit')).toBe('10000');
+    },
+  );
+  it('narrows a 5000-row page at offset 6600 to the 3400 rows left in the window', async () => {
+    const fetcher = installToolHttp(procedurePage);
+    const data = expectSuccessTwin(
+      await runToolContract(listProceduresTool, { offset: 6600, limit: 5000 }),
+    );
+    expect(data.items).toHaveLength(3400);
+    expect(data).toMatchObject({
+      page: { offset: 6600, limit: 3400, returned: 3400, has_more: true },
+      notice: `Requested limit normalized to 3400: offset plus limit cannot pass the 10000-result search window. ${windowNotices} ${orderingNotice}`,
+    });
+    expect(data.page).not.toHaveProperty('next_offset');
+    expect([...new URL(String(fetcher.mock.calls[0]?.[0])).searchParams]).toEqual([
+      ['offset', '6600'],
+      ['limit', '3400'],
+      ['format', 'application/ld+json'],
+    ]);
+  });
+  describe('with EUPARL_CLAMP_LIMITS=false', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      initServerConfig();
+    });
+    it('keeps limit open, narrowing a limit above the procedure cap with a notice', async () => {
+      vi.stubEnv('EUPARL_CLAMP_LIMITS', 'false');
+      initServerConfig();
+      const fetcher = installToolHttp(procedurePage);
+      const data = expectSuccessTwin(await runToolContract(listProceduresTool, { limit: 1e100 }));
+      expect(data.page).toMatchObject({ offset: 0, limit: 10000, returned: 10000, has_more: true });
+      expect(data.notice).toContain(
+        'Requested limit normalized to the effective maximum of 10000 procedures.',
+      );
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('limit')).toBe('10000');
+    });
+  });
   it('normalizes type aliases and renders exact sparse records plus active source links', async () => {
     const reference = '2025/9001(COD) `quoted`\n**literal markdown**';
     const fetcher = installToolHttp(

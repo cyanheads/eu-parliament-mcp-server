@@ -397,9 +397,8 @@ describe('Parliament reference codes', () => {
   it('states acquisition bounds, local sizing, snapshots and stable search geometry', () => {
     const paging = referenceEntries('coverage').find((item) => item.code === 'paging')?.description;
     for (const expected of [
-      '1000 procedures',
-      '1000 questions',
-      '1000 documents',
+      'Acquisition bounds: 10000 procedures, 10000 questions, 10000 documents,',
+      'Unfiltered procedure pages can repeat or omit records, though one call with limit 10000 at offset 0 reads the window from one ordering;',
       '400 speeches',
       '1000 keyword speeches',
       '100 speeches with text',
@@ -441,7 +440,7 @@ describe('Parliament reference codes', () => {
     const coverage = (code: string) =>
       referenceEntries('coverage').find((item) => item.code === code)?.description;
     expect(coverage('documents')).toContain(
-      'MEP declarations on awareness of conflicts of interest filter by person_id, related_process_id, title, year, term, awareness_of_conflict, committee and capacity_role; Parliament matches no declaration for a member within a term, so term and person_id are not combined.',
+      'MEP declarations on awareness of conflicts of interest filter by person_id, related_process_id, title, year, term, awareness_of_conflict, current_only, committee and capacity_role; Parliament matches no declaration for a member within a term, so term and person_id are not combined. current_only keeps the versions Parliament marks current, which can still include declarations a later one replaces (superseded_by_ids, counted in a notice); Parliament applies one of current_only and awareness_of_conflict per request, so they are not combined.',
     );
     const paging = coverage('paging');
     for (const expected of [

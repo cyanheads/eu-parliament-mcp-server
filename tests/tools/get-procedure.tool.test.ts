@@ -926,3 +926,166 @@ describe('euparl_get_procedure activity types', () => {
     },
   );
 });
+
+describe('euparl_get_procedure participation roles', () => {
+  const procedure_id = '2025-0210';
+  const shadow = 'def/ep-roles/RAPPORTEUR_SHADOW';
+  const opinion = 'def/ep-roles/RAPPORTEUR_SHADOW_OPINION';
+  /**
+   * 2025-0210 trimmed: participation NMSR-58766-2025-01-16 publishes two roles, shadow opinion
+   * first, as on /procedures/2025-0210 on 2026-12-13, beside a single-role participation.
+   * `reverse` flips that role array.
+   */
+  const multiRoleProcedure = (reverse = false) => ({
+    id: 'eli/dl/proc/2025-0210',
+    process_id: '2025-0210',
+    label: '2025/0210(BUD)',
+    process_type: 'def/ep-procedure-types/BUD',
+    consists_of: [
+      {
+        id: 'eli/dl/event/2025-0210-DEC-ADCP-CULT-2025-09-24',
+        activity_id: '2025-0210-DEC-ADCP-CULT-2025-09-24',
+        activity_date: '2025-09-24',
+        had_activity_type: 'def/ep-activities/COMMITTEE_ADOPTING_OPINION',
+        decided_on_a_realization_of: ['eli/dl/doc/CULT-AD-775684'],
+      },
+    ],
+    had_participation: [
+      {
+        id: 'eli/dl/participation/2025-0210-NMSR-88552-2025-02-06',
+        activity_date: '2025-02-06',
+        had_participant_person: ['person/88552'],
+        participation_role: shadow,
+        politicalGroup: 'org/PFE',
+        precedenceOrder: 603,
+      },
+      {
+        id: 'eli/dl/participation/2025-0210-NMSR-58766-2025-01-16',
+        activity_date: '2025-01-16',
+        had_participant_person: ['person/58766'],
+        participation_role: reverse ? [shadow, opinion] : [opinion, shadow],
+        politicalGroup: 'org/VERTS-ALE',
+        precedenceOrder: [1306, 606],
+      },
+    ],
+    was_scheduled_in: [
+      {
+        id: 'eli/dl/event/MTG-PL-2025-11-25-OJ-ITM-D-65',
+        activity_date: '2025-11-25',
+        had_activity_type: 'def/ep-activities/PLENARY_DEBATE',
+        notation_agendaPoint: 'D-65',
+      },
+    ],
+  });
+  const participants = [
+    {
+      id: 'eli/dl/participation/2025-0210-NMSR-58766-2025-01-16',
+      person_ids: ['58766'],
+      organization_ids: [],
+      role_values: [shadow, opinion],
+      date: '2025-01-16',
+      political_group_id: 'org/VERTS-ALE',
+    },
+    {
+      id: 'eli/dl/participation/2025-0210-NMSR-88552-2025-02-06',
+      person_ids: ['88552'],
+      organization_ids: [],
+      role: shadow,
+      date: '2025-02-06',
+      political_group_id: 'org/PFE',
+    },
+  ];
+
+  it('answers every section of a procedure whose participation publishes two roles', async () => {
+    installToolHttp(() => envelopeResponse([multiRoleProcedure()]));
+    expect(
+      expectSuccessTwin(await runToolContract(getProcedureTool, { procedure_id })),
+    ).toMatchObject({
+      found: true,
+      reference: '2025/0210(BUD)',
+      available_sections: [
+        { name: 'events', count: 1 },
+        { name: 'participants', count: 2 },
+        { name: 'documents', count: 1 },
+        { name: 'agenda_items', count: 1 },
+      ],
+    });
+    for (const section of ['events', 'documents', 'agenda_items'] as const)
+      expect(
+        expectSuccessTwin(await runToolContract(getProcedureTool, { procedure_id, section })),
+      ).toMatchObject({ found: true, totalCount: 1 });
+    const wire = await runToolContract(getProcedureTool, { procedure_id, section: 'participants' });
+    expect(expectSuccessTwin(wire).participants).toEqual(participants);
+    const text = contractText(wire);
+    expect(text).toContain(
+      'result.participants[0].role_values[0]: ` "def/ep-roles/RAPPORTEUR_SHADOW" `\n\nresult.participants[0].role_values[1]: ` "def/ep-roles/RAPPORTEUR_SHADOW_OPINION" `',
+    );
+    expect(text).not.toContain('result.participants[0].role:');
+    expect(text).toContain('result.participants[1].role: ` "def/ep-roles/RAPPORTEUR_SHADOW" `');
+    expect(text).not.toContain('result.participants[1].role_values');
+  });
+
+  it('returns the same participants pages and snapshot whichever order the roles arrive in', async () => {
+    installToolHttp((_url, _init, index) =>
+      envelopeResponse([multiRoleProcedure(index % 2 === 1)]),
+    );
+    const forward = expectSuccessTwin(
+      await runToolContract(getProcedureTool, { procedure_id, section: 'participants' }),
+    );
+    const reversed = expectSuccessTwin(
+      await runToolContract(getProcedureTool, { procedure_id, section: 'participants' }),
+    );
+    expect(forward.participants).toEqual(participants);
+    expect(reversed.participants).toEqual(participants);
+    const snapshot = snapshotOf(forward);
+    expect(snapshotOf(reversed)).toBe(snapshot);
+    // One row per page, the upstream role order flipping on every request.
+    const rows: unknown[] = [];
+    for (let offset = 0; offset < participants.length; offset++) {
+      const page = expectSuccessTwin(
+        await runToolContract(getProcedureTool, {
+          procedure_id,
+          section: 'participants',
+          limit: 1,
+          offset,
+          ...(offset > 0 && { snapshot }),
+        }),
+      );
+      expect(snapshotOf(page)).toBe(snapshot);
+      rows.push(...z.array(z.unknown()).parse(page.participants));
+    }
+    expect(rows).toEqual(participants);
+    const past = expectSuccessTwin(
+      await runToolContract(getProcedureTool, {
+        procedure_id,
+        section: 'participants',
+        offset: participants.length,
+        snapshot,
+      }),
+    );
+    expect(past.participants).toEqual([]);
+    expect(past.page).toMatchObject({ returned: 0, has_more: false, snapshot });
+  });
+
+  it('keeps an empty role array, a shape Parliament does not publish, a record-shape failure', async () => {
+    const procedure = multiRoleProcedure();
+    installToolHttp(() =>
+      envelopeResponse([
+        {
+          ...procedure,
+          had_participation: [{ ...procedure.had_participation[0], participation_role: [] }],
+        },
+      ]),
+    );
+    const result = await runToolContract(getProcedureTool, { procedure_id });
+    expect(result.structuredContent).toMatchObject({
+      error: {
+        code: JsonRpcErrorCode.SerializationError,
+        message: 'Parliament returned an unexpected JSON-LD record shape.',
+      },
+    });
+    expect(contractText(result)).toContain(
+      'Parliament returned an unexpected JSON-LD record shape.',
+    );
+  });
+});

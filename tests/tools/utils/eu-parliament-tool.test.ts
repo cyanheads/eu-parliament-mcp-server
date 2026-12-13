@@ -28,7 +28,7 @@ import { envelopeResponse } from '../../helpers/eu-parliament-fixtures.js';
  */
 const tools = [
   [listProceduresTool, undefined],
-  [listQuestionsTool, 1000],
+  [listQuestionsTool, 10000],
   [searchDocumentsTool, 10000],
   [searchSpeechesTool, 10000],
   [searchMepsTool, undefined],
@@ -117,17 +117,19 @@ describe('shared limit input', () => {
   it('states what a strict-mode limit returns when a strict bound passes every page cap', () => {
     strictMode();
     expect(advertisedLimit(searchDocumentsTool).description).toBe(
-      "Items per page; default 20. Caps: 1000 documents, 100 adopted texts, 100 keyword adopted texts, or 100 MEP declarations; above 10000 is rejected, and a smaller limit above the mode's cap narrows to it with a notice.",
+      "Items per page; default 20. Caps: 10000 documents, 100 adopted texts, 100 keyword adopted texts, or 100 MEP declarations; above 10000 is rejected, and a smaller limit above the mode's cap narrows to it with a notice.",
     );
     expect(advertisedLimit(searchSpeechesTool).description).toBe(
       "Items per page; default 20. Caps: 400 speeches, 1000 keyword speeches, or 100 speeches with text; above 10000 is rejected, and a smaller limit above the mode's cap narrows to it with a notice.",
     );
     expect(advertisedLimit(listQuestionsTool).description).toBe(
-      'Items per page; default 20. Caps: 1000 questions; above 1000 is rejected.',
+      'Items per page; default 20. Caps: 10000 questions; above 10000 is rejected.',
     );
   });
   it('distinguishes local modes from verified upstream bounds without Infinity in schemas', () => {
-    expect(advertisedLimit(listProceduresTool).description).toContain('1000 procedures');
+    expect(advertisedLimit(listProceduresTool).description).toContain(
+      'Caps: 10000 procedures; a larger limit narrows to the cap with a notice.',
+    );
     expect(advertisedLimit(listProceduresTool).description).toContain('with no output-size cap');
     expect(advertisedLimit(listReferenceTool).description).toContain('20 organization lookups');
     expect(advertisedLimit(getPlenaryVotesTool).description).toContain('1000 sittings');
@@ -156,26 +158,34 @@ describe('shared limit input', () => {
       expect(fetcher).not.toHaveBeenCalled();
     },
   );
-  it.each([1001, 1e100])(
+  it.each([10001, 1e100])(
     'accepts limit %s by default and rejects it in a fully bounded tool with EUPARL_CLAMP_LIMITS=false',
     async (limit) => {
       const fetcher = installToolHttp(() => envelopeResponse([]));
       expect(expectSuccessTwin(await runToolContract(listQuestionsTool, { limit }))).toMatchObject({
-        page: { limit: 1000 },
+        page: { limit: 10000 },
       });
       strictMode();
       expect(
-        expectSuccessTwin(await runToolContract(listQuestionsTool, { limit: 1000 })),
-      ).toMatchObject({ page: { limit: 1000 } });
+        expectSuccessTwin(await runToolContract(listQuestionsTool, { limit: 10000 })),
+      ).toMatchObject({ page: { limit: 10000 } });
       const rejected = await runToolContract(listQuestionsTool, { limit });
       expect(rejected).toMatchObject({
         isError: true,
         structuredContent: { error: { code: JsonRpcErrorCode.InvalidParams } },
       });
-      expect(contractText(rejected)).toContain('Too big: expected number to be <=1000');
+      expect(contractText(rejected)).toContain('Too big: expected number to be <=10000');
       expect(fetcher).toHaveBeenCalledTimes(2);
     },
   );
+  it('serves limit 1001 as asked with EUPARL_CLAMP_LIMITS=false, inside the questions bound', async () => {
+    strictMode();
+    const fetcher = installToolHttp(() => envelopeResponse([]));
+    const data = expectSuccessTwin(await runToolContract(listQuestionsTool, { limit: 1001 }));
+    expect(data.page).toMatchObject({ limit: 1001 });
+    expect(data.notice ?? '').not.toContain('Requested limit normalized');
+    expect(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('limit')).toBe('1001');
+  });
   it('keeps mixed local modes open in strict mode while bounding organization work', async () => {
     strictMode();
     const fetcher = installToolHttp(() => new Response(null, { status: 404 }));

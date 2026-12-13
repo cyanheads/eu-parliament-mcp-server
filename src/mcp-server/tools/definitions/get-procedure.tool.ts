@@ -14,6 +14,7 @@ import {
   optionalString,
   pageSchema,
   pagingInputFields,
+  roleValuesSchema,
   serviceInput,
 } from '@/mcp-server/tools/utils/eu-parliament-tool.js';
 import {
@@ -56,6 +57,7 @@ const participantSchema = z
         'Participating organizations, sorted; resolve with euparl_list_reference topic organizations.',
       ),
     role: z.string().optional().describe('Published historical participation role.'),
+    role_values: roleValuesSchema,
     date: z.string().optional().describe('Published participation date.'),
     stage: z.string().optional().describe('Published participation stage.'),
     political_group_id: z

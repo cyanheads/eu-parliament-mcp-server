@@ -1296,7 +1296,7 @@ describe('euparl_search_documents contract', () => {
       'superseded_by_ids',
     ];
     const overHundred =
-      'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role to 100 or fewer, which arrive whole in one request.';
+      'More than 100 MEP declarations match, and Parliament keeps no single order for such a set across its 100-row pages, so pages can repeat some declarations and omit others. Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, current_only, work_type, committee or capacity_role to 100 or fewer, which arrive whole in one request.';
     /** A `/meps-declarations` list response carrying Parliament's `meta.total`. */
     const declarationList = (data: unknown[], total: number) =>
       new Response(JSON.stringify({ data, meta: { total } }));
@@ -1437,7 +1437,7 @@ describe('euparl_search_documents contract', () => {
         expectErrorTwin(
           search,
           'invalid_filter',
-          'Use source mep_declarations for person_id, awareness_of_conflict, committee or capacity_role, or remove those filters.',
+          'Use source mep_declarations for person_id, awareness_of_conflict, current_only, committee or capacity_role, or remove those filters.',
           JsonRpcErrorCode.ValidationError,
         );
         const get = await runToolContract(searchDocumentsTool, {
@@ -1637,7 +1637,7 @@ describe('euparl_search_documents contract', () => {
       expectErrorTwin(
         window,
         'invalid_filter',
-        'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, work_type, committee or capacity_role. Restart paging at offset 0 after narrowing.',
+        'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, current_only, work_type, committee or capacity_role. Restart paging at offset 0 after narrowing.',
         JsonRpcErrorCode.ValidationError,
       );
       expect(contractText(window)).toContain(
@@ -1731,7 +1731,7 @@ describe('euparl_search_documents contract', () => {
     });
 
     const misplaced =
-      'Use source mep_declarations for person_id, awareness_of_conflict, committee or capacity_role, or remove those filters.';
+      'Use source mep_declarations for person_id, awareness_of_conflict, current_only, committee or capacity_role, or remove those filters.';
     const adoptedOnly = (key: string) =>
       `Remove ${key} for source mep_declarations and narrow by year, or by title, which matches the member, capacity, committee and procedure a declaration title names; text and sitting dates search source adopted_texts.`;
     it.each([
@@ -1790,6 +1790,36 @@ describe('euparl_search_documents contract', () => {
         'awareness_of_conflict is not supported in this mode.',
         'Remove awareness_of_conflict, or select a mode that accepts awareness_of_conflict.',
       ],
+      [
+        { source: 'mep_declarations', current_only: true, awareness_of_conflict: false },
+        'invalid_filter',
+        'current_only and awareness_of_conflict cannot be combined with source "mep_declarations": Parliament does not intersect the two filters. Each is accepted without the other.',
+        'Retry with current_only alone, or with awareness_of_conflict alone and set aside the rows whose superseded_by_ids names a replacing declaration.',
+      ],
+      [
+        { source: 'mep_declarations', current_only: true, awareness_of_conflict: true },
+        'invalid_filter',
+        'current_only and awareness_of_conflict cannot be combined with source "mep_declarations": Parliament does not intersect the two filters. Each is accepted without the other.',
+        'Retry with current_only alone, or with awareness_of_conflict alone and set aside the rows whose superseded_by_ids names a replacing declaration.',
+      ],
+      [
+        { source: 'adopted_texts', current_only: true },
+        'invalid_filter',
+        'current_only is accepted only with source "mep_declarations", not with source "adopted_texts".',
+        misplaced,
+      ],
+      [
+        { source: 'plenary', current_only: true, awareness_of_conflict: true },
+        'invalid_filter',
+        'awareness_of_conflict and current_only are accepted only with source "mep_declarations", not with source "plenary".',
+        misplaced,
+      ],
+      [
+        { mode: 'get', document_id: awareId, current_only: true },
+        'invalid_mode_fields',
+        'current_only is not supported in this mode.',
+        'Remove current_only, or select a mode that accepts current_only.',
+      ],
     ] as const)(
       'rejects %j before HTTP naming the parameter as written',
       async (input, reason, message, hint) => {
@@ -1801,6 +1831,95 @@ describe('euparl_search_documents contract', () => {
         expect(fetcher).not.toHaveBeenCalled();
       },
     );
+
+    describe('current_only', () => {
+      /**
+       * Live `person-id=197463&filter-output=current-version` rows (2026-12-13), trimmed: Parliament
+       * keeps 462532 and 501064 though a later declaration replaces each; 504823 ends the second chain.
+       */
+      const current = (id: string, previous: string, replacing?: string) => ({
+        id: `eli/dl/doc/${id}`,
+        identifier: id,
+        label: id,
+        work_type: 'def/ep-document-types/MEMBER_DECLARATION_INTEREST_CONFLICT',
+        document_date: id.slice(11, 21),
+        title_dcterms: { en: `Declaration on awareness of conflicts of interest - ${id}` },
+        awarenessOfConflict: false,
+        previousVersion: [`eli/dl/doc/${previous}`],
+        ...(replacing && { inverse_previousVersion: [`eli/dl/doc/${replacing}`] }),
+      });
+      const rows = [
+        current(
+          'DCI-197463-2025-05-15-462532',
+          'DCI-197463-2025-04-09-454935',
+          'DCI-197463-2025-11-10-505543',
+        ),
+        current(
+          'DCI-197463-2025-10-21-501064',
+          'DCI-197463-2025-07-18-483769',
+          'DCI-197463-2025-11-04-503768',
+        ),
+        current('DCI-197463-2025-11-07-504823', 'DCI-197463-2025-11-04-503768'),
+      ];
+      const query = (fetcher: ReturnType<typeof installToolHttp>) =>
+        new URL(String(fetcher.mock.calls[0]?.[0])).searchParams;
+
+      it('sends filter-output=current-version, echoes current_only and counts the replaced rows kept, on both surfaces', async () => {
+        const fetcher = installToolHttp(() => declarationList(rows, 3));
+        const result = await runToolContract(searchDocumentsTool, {
+          source: 'mep_declarations',
+          person_id: '197463',
+          current_only: true,
+          limit: 100,
+        });
+        const data = expectSuccessTwin(result);
+        expect(data.appliedFilters).toEqual({
+          source: 'mep_declarations',
+          language: 'en',
+          person_id: '197463',
+          current_only: true,
+        });
+        expect(data).toMatchObject({ totalCount: 3, page: { returned: 3, has_more: false } });
+        expect(
+          z
+            .array(z.object({ superseded_by_ids: z.array(z.string()).optional() }))
+            .parse(data.items)
+            .map((row) => row.superseded_by_ids),
+        ).toEqual([['DCI-197463-2025-11-10-505543'], ['DCI-197463-2025-11-04-503768'], undefined]);
+        expect(data.notice).toBe(
+          "Parliament's current-version filter kept 2 declarations on this page that a later declaration replaces; they carry superseded_by_ids and are counted in the total.",
+        );
+        const text = contractText(result);
+        expect(text).toContain('appliedFilters.current_only: true');
+        expect(text).toContain("Parliament's current-version filter kept 2 declarations");
+        expect([query(fetcher).get('person-id'), query(fetcher).get('filter-output')]).toEqual([
+          '197463',
+          'current-version',
+        ]);
+        expect(fetcher).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([{}, { current_only: false }])(
+        'sends no filter-output, echoes no current_only and counts no replaced row for %j',
+        async (input) => {
+          const fetcher = installToolHttp(() => declarationList(rows, 3));
+          const result = await runToolContract(searchDocumentsTool, {
+            source: 'mep_declarations',
+            person_id: '197463',
+            ...input,
+          });
+          const data = expectSuccessTwin(result);
+          expect(data.appliedFilters).toEqual({
+            source: 'mep_declarations',
+            language: 'en',
+            person_id: '197463',
+          });
+          expect(data).not.toHaveProperty('notice');
+          expect(contractText(result)).not.toContain('current_only');
+          expect(query(fetcher).has('filter-output')).toBe(false);
+        },
+      );
+    });
 
     it('routes the declaration work type to source mep_declarations, which sends it', async () => {
       const fetcher = installToolHttp(() => declarationList([declarationRow], 1));
@@ -2096,7 +2215,7 @@ describe('euparl_search_documents contract', () => {
     expectErrorTwin(
       await runToolContract(searchDocumentsTool, input),
       'invalid_arguments',
-      'Unknown key snapshot. This tool accepts: mode, source, document_id, text, title, order, year, term, work_type, sitting_date, sitting_date_end, related_process_id, person_id, committee, capacity_role, awareness_of_conflict, offset, limit, language.',
+      'Unknown key snapshot. This tool accepts: mode, source, document_id, text, title, order, year, term, work_type, sitting_date, sitting_date_end, related_process_id, person_id, committee, capacity_role, awareness_of_conflict, current_only, offset, limit, language.',
     );
     expect(fetcher).not.toHaveBeenCalled();
   });
@@ -2129,9 +2248,9 @@ describe('euparl_search_documents contract', () => {
       vi.stubEnv('EUPARL_CLAMP_LIMITS', 'false');
       initServerConfig();
     }
-    /** A 3000-row family listing sliced by the requested offset and limit, as Parliament serves it. */
-    function installListing() {
-      const pool = Array.from({ length: 3000 }, (_, i) => `D-9-2020-${String(i).padStart(4, '0')}`);
+    /** A family listing of `size` rows sliced by the requested offset and limit, as Parliament serves it. */
+    function installListing(size = 3000) {
+      const pool = Array.from({ length: size }, (_, i) => `D-9-2020-${String(i).padStart(4, '0')}`);
       return installToolHttp((url) => {
         const offset = Number(url.searchParams.get('offset'));
         const rows = pool.slice(offset, offset + Number(url.searchParams.get('limit')));
@@ -2163,21 +2282,25 @@ describe('euparl_search_documents contract', () => {
       [
         'source committee',
         { source: 'committee' },
-        1000,
-        'Requested limit normalized to the effective maximum of 1000 documents.',
+        10000,
+        'Requested limit normalized to the effective maximum of 10000 documents.',
       ],
       [
         'source plenary',
         { source: 'plenary' },
-        1000,
-        'Requested limit normalized to the effective maximum of 1000 documents.',
+        10000,
+        'Requested limit normalized to the effective maximum of 10000 documents.',
       ],
     ] as const;
+    // Committee and plenary pages are bounded at the strict maximum itself, so only adopted texts narrow in strict mode.
+    const familyShapes = shapes.filter(([, , bound]) => bound === 10000);
 
     it.each(
-      shapes.flatMap(([shape, scope, bound, notice]) =>
-        [1001, 5000, 10000].map((limit) => ({ shape, limit, scope, bound, notice })),
-      ),
+      shapes
+        .filter(([, , bound]) => bound < 10000)
+        .flatMap(([shape, scope, bound, notice]) =>
+          [1001, 5000, 10000].map((limit) => ({ shape, limit, scope, bound, notice })),
+        ),
     )(
       'answers $shape at limit $limit with $bound rows, the normalization notice and next_offset',
       async ({ limit, scope, bound, notice }) => {
@@ -2221,7 +2344,8 @@ describe('euparl_search_documents contract', () => {
     it.each(shapes)(
       'keeps answering %s at limit 10001 by default with the same page',
       async (_, scope, bound, notice) => {
-        const fetcher = installListing();
+        // A listing larger than the bound, under the adopted-text search window.
+        const fetcher = installListing(Math.max(3000, bound + 500));
         const data = expectSuccessTwin(
           await runToolContract(searchDocumentsTool, { ...scope, limit: 10001 }),
         );
@@ -2232,6 +2356,52 @@ describe('euparl_search_documents contract', () => {
         expect(fetcher).toHaveBeenCalledTimes(1);
       },
     );
+    it.each(
+      familyShapes.flatMap(([shape, scope]) =>
+        [1001, 10000].flatMap((limit) =>
+          [true, false].map((strict) => ({ shape, scope, limit, strict })),
+        ),
+      ),
+    )(
+      'serves $shape at limit $limit as asked (strict $strict) with next_offset and no normalization',
+      async ({ scope, limit, strict }) => {
+        if (strict) strictMode();
+        const fetcher = installListing(10500);
+        const result = await runToolContract(searchDocumentsTool, { ...scope, limit });
+        const data = expectSuccessTwin(result);
+        expect(data.items).toHaveLength(limit);
+        expect(data.page).toEqual({
+          offset: 0,
+          limit,
+          returned: limit,
+          has_more: true,
+          next_offset: limit,
+        });
+        expect(data).toMatchObject({ totalCount: 10500, notice: `Continue with offset ${limit}.` });
+        const text = contractText(result);
+        expect(text).toContain(`result.items[${limit - 1}].document_id: \` "D-9-2020-`);
+        expect(text).not.toContain('Requested limit normalized');
+        const sent = fetcher.mock.calls.map(([url]) => new URL(String(url)).searchParams);
+        expect(sent.map((query) => [query.get('offset'), query.get('limit')])).toEqual([
+          ['0', String(limit)],
+        ]);
+      },
+    );
+    it('lists all 3295 committee documents without term in one call at limit 10000', async () => {
+      const fetcher = installListing(3295);
+      const data = expectSuccessTwin(
+        await runToolContract(searchDocumentsTool, { source: 'committee', limit: 10000 }),
+      );
+      expect(data.items).toHaveLength(3295);
+      expect(data).toMatchObject({
+        page: { offset: 0, limit: 10000, returned: 3295, has_more: false },
+        totalCount: 3295,
+      });
+      expect(data).not.toHaveProperty('notice');
+      expect(data.page).not.toHaveProperty('next_offset');
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams.get('limit')).toBe('10000');
+    });
   });
 
   describe('adopted_texts related_process_id index notice', () => {

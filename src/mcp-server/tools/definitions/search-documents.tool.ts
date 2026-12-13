@@ -171,7 +171,7 @@ const documentDetailSchema = documentSummarySchema
 export const searchDocumentsTool = tool('euparl_search_documents', {
   title: 'Search parliamentary documents',
   description:
-    "Search adopted texts, committee documents, plenary documents, or MEP declarations on awareness of conflicts of interest (source mep_declarations); mode get with document_id returns any work's metadata and source-file links, not extracted text. Get takes document IDs from every tool, whatever the family; parent_document_ids lead from subdivisions to parent files, and adopted and based-on relations read with mode get, though a target can be unavailable upstream. Detail procedure_ids add the procedure an adopted text, plenary or committee document publishes on its family record; adopted and based-on relations never imply procedure links. Filters: text and sitting dates serve adopted_texts; title and related_process_id serve adopted_texts and mep_declarations; person_id, awareness_of_conflict, committee and capacity_role serve mep_declarations. Source committee takes term but no year, source plenary year but no term. euparl_list_reference topic document_types lists work_type codes. Adopted-text rows carry title, date, procedure_ids and published corrigenda; declaration rows add what was declared, capacities and version links; committee and plenary rows carry identity only, so their title and date need mode get. Adopted texts sort by document_id without keywords or with order sorted. Default keyword relevance and declaration searches past 100 matches can repeat or omit records across pages; declarations use aligned 100-row pages. Adopted texts and declarations reach the first 10000 results; continue with page.next_offset when present, otherwise narrow the filters.",
+    "Search adopted texts, committee documents, plenary documents, or MEP declarations on awareness of conflicts of interest (source mep_declarations); mode get with document_id returns any work's metadata and source-file links, not extracted text. Get takes document IDs from every tool, whatever the family; parent_document_ids lead from subdivisions to parent files, and adopted and based-on relations read with mode get, though a target can be unavailable upstream. Detail procedure_ids add the procedure an adopted text, plenary or committee document publishes on its family record; adopted and based-on relations never imply procedure links. Filters: text and sitting dates serve adopted_texts; title and related_process_id serve adopted_texts and mep_declarations; person_id, awareness_of_conflict, current_only, committee and capacity_role serve mep_declarations. Source committee takes term but no year, source plenary year but no term. euparl_list_reference topic document_types lists work_type codes. Adopted-text rows carry title, date, procedure_ids and published corrigenda; declaration rows add what was declared, capacities and version links; committee and plenary rows carry identity only, so their title and date need mode get. Adopted texts sort by document_id without keywords or with order sorted. Default keyword relevance and declaration searches past 100 matches can repeat or omit records across pages; declarations use aligned 100-row pages. Adopted texts and declarations reach the first 10000 results; continue with page.next_offset when present, otherwise narrow the filters.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({
@@ -243,6 +243,12 @@ export const searchDocumentsTool = tool('euparl_search_documents', {
         .describe(
           'mep_declarations only: true keeps declarations of awareness of a conflict of interest, false those declaring none.',
         ),
+      current_only: z
+        .boolean()
+        .default(false)
+        .describe(
+          'mep_declarations only; default false, every version. True keeps the versions Parliament marks current, which can still include declarations a later one replaces (a notice counts them); never with awareness_of_conflict.',
+        ),
       ...pagingInputFields('documents', 'adopted_documents', 'keyword_documents', 'declarations'),
     })
     .strict(),
@@ -268,7 +274,7 @@ export const searchDocumentsTool = tool('euparl_search_documents', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A code, identifier, language, date range or source filter is unsupported, term is combined with person_id, or an adopted-text or declaration offset reaches the 10000-result search window.',
+      when: 'A code, identifier, language, date range or source filter is unsupported, term is combined with person_id or current_only with awareness_of_conflict, or an adopted-text or declaration offset reaches the 10000-result search window.',
       recovery:
         'Call euparl_list_reference with topic identifiers or the relevant code topic, then retry with a supported value.',
       thrownBy: 'service',

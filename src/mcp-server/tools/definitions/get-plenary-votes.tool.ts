@@ -450,7 +450,7 @@ export const getPlenaryVotesTool = tool('euparl_get_plenary_votes', {
     {
       reason: 'invalid_filter',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'An identifier, date, year, term or language is unsupported, or vote_item_id or decision_id is from another sitting date.',
+      when: 'An identifier, date, year, term or language is unsupported, or vote_item_id or decision_id is from another sitting date or holds the other kind of ID.',
       recovery:
         'Call euparl_list_reference with topic identifiers or the relevant code topic, then retry with a supported value.',
       thrownBy: 'service',

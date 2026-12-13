@@ -917,22 +917,22 @@ describe('Parliament normalization', () => {
     });
   });
   it.each([
-    ['procedures', 1000],
-    ['questions', 1000],
-    ['documents', 1000],
+    ['procedures', 10000],
+    ['questions', 10000],
+    ['documents', 10000],
     ['speeches', 400],
     ['keyword_speeches', 1000],
     ['text_speeches', 100],
-    ['meps', 5000],
-    ['memberships', 5000],
-    ['procedure_sections', 5000],
-    ['voters', 5000],
+    ['meps', 20000],
+    ['memberships', 20000],
+    ['procedure_sections', 20000],
+    ['voters', 20000],
     ['sittings', 1000],
-    ['decisions', 5000],
+    ['decisions', 20000],
     ['reference', 1000],
     ['organizations', 20],
   ] as const)('caps a %s page at %i whole items', (collection, cap) => {
-    expect(pageWindow({ limit: 5000 }, collection)).toEqual({ offset: 0, limit: cap });
+    expect(pageWindow({ limit: 20_000 }, collection)).toEqual({ offset: 0, limit: cap });
     expect(pageWindow({ offset: 7, limit: cap }, collection)).toEqual({ offset: 7, limit: cap });
     expect(pageWindow({}, collection)).toEqual({ offset: 0, limit: 20 });
   });
@@ -943,6 +943,10 @@ describe('Parliament normalization', () => {
     [{ offset: 9700, limit: 1000 }, 300, 1000],
     [{ offset: 9000, limit: 250 }, 250, 250],
     [{ offset: 10000, limit: 1000 }, 1000, 1000],
+    [{ offset: 0, limit: 20000 }, 10000, 10000],
+    [{ offset: 1, limit: 10000 }, 9999, 10000],
+    [{ offset: 6600, limit: 5000 }, 3400, 5000],
+    [{ offset: 10000, limit: 10001 }, 10000, 10000],
   ])('narrows %j to %i inside a 10000-result window and %i without one', (input, inside, open) => {
     expect(pageWindow(input, 'procedures', 10_000)).toEqual({
       offset: input.offset,
@@ -1909,6 +1913,8 @@ describe('original languages', () => {
       speech_id: 'S-1',
       participants: [],
       document_ids: [],
+      parent_event_ids: [],
+      parent_document_ids: [],
       original_languages: [],
       source_url: 'https://data.europarl.europa.eu/eli/dl/event/S-1',
     });
@@ -1988,6 +1994,17 @@ describe('published activity types', () => {
     },
   );
 
+  it('counts a repeated activity type once on every reader', () => {
+    for (const row of read([vote, vote])) {
+      expect(row).toHaveProperty('activity_type', vote);
+      expect(row).not.toHaveProperty('activity_type_values');
+    }
+    for (const row of read([vote, activity, vote])) {
+      expect(row).toHaveProperty('activity_type_values', [activity, vote]);
+      expect(row).not.toHaveProperty('activity_type');
+    }
+  });
+
   it.each([
     ['def/ep-activities/MEETING_PART', 'MEETING_PART', true],
     ['MEETING_PART', 'MEETING_PART', true],
@@ -1999,5 +2016,204 @@ describe('published activity types', () => {
     [undefined, 'MEETING_PART', false],
   ] as const)('reads %j as publishing %s: %s', (published, code, expected) => {
     expect(hasActivityType(published, code)).toBe(expected);
+  });
+});
+
+describe('published participation roles', () => {
+  const shadow = 'def/ep-roles/RAPPORTEUR_SHADOW';
+  const opinion = 'def/ep-roles/RAPPORTEUR_SHADOW_OPINION';
+  /**
+   * What each reader of `participation_role` returns for one participation publishing `role`:
+   * procedure participant and speech participant.
+   */
+  const read = (role: unknown) => [
+    normalizeProcedure(
+      procedureSchema.parse({
+        id: 'eli/dl/proc/2025-0210',
+        had_participation: [{ id: 'eli/dl/participation/P-1', participation_role: role }],
+      }),
+      'en',
+      [],
+    ).participants[0],
+    normalizeSpeech(
+      speechSchema.parse({
+        id: 'eli/dl/event/S-1',
+        had_participation: { id: 'p/1', participation_role: role },
+      }),
+      'en',
+      [],
+    ).participants[0],
+  ];
+
+  it.each([
+    ['one published role', shadow],
+    ['a one-element role array', [shadow]],
+    ['a role repeated in its array', [shadow, shadow]],
+  ])('keeps %s as role on every reader', (_case, published) => {
+    for (const row of read(published)) {
+      expect(row).toHaveProperty('role', shadow);
+      expect(row).not.toHaveProperty('role_values');
+    }
+  });
+
+  it('carries neither field when no role is published', () => {
+    for (const row of read(undefined)) {
+      expect(row).not.toHaveProperty('role');
+      expect(row).not.toHaveProperty('role_values');
+    }
+  });
+
+  it.each([
+    // 2025-0210-NMSR-58766-2025-01-16 as published, then reversed.
+    [
+      [opinion, shadow],
+      [shadow, opinion],
+    ],
+    [
+      [shadow, opinion],
+      [shadow, opinion],
+    ],
+    [
+      ['def/ep-roles/C', 'def/ep-roles/A', 'def/ep-roles/B'],
+      ['def/ep-roles/A', 'def/ep-roles/B', 'def/ep-roles/C'],
+    ],
+    [
+      [opinion, shadow, opinion],
+      [shadow, opinion],
+    ],
+    // Code-unit order, not locale order: an uppercase bare code sorts before a lowercase URI.
+    [
+      [shadow, 'RAPPORTEUR'],
+      ['RAPPORTEUR', shadow],
+    ],
+  ])('carries %j as role_values %j, without role, on every reader', (published, sorted) => {
+    for (const row of read(published)) {
+      expect(row).toHaveProperty('role_values', sorted);
+      expect(row).not.toHaveProperty('role');
+    }
+  });
+});
+
+describe('speech parent events and transcript items', () => {
+  const item11 = 'MTG-PL-2026-04-28-PVCRE-ITM-11';
+  const item12 = 'MTG-PL-2026-04-28-PVCRE-ITM-12';
+  const transcript = 'CRE-10-2026-04-28-ITM-012';
+  /** Speech SPEECH-1 publishing `fields`, read as metadata and with text. */
+  const read = (fields: Record<string, unknown>, notices: string[] = []) =>
+    [false, true].map((text) =>
+      normalizeSpeech(
+        speechSchema.parse({ id: 'eli/dl/event/SPEECH-1', ...fields }),
+        'en',
+        notices,
+        { text },
+      ),
+    );
+  const recording = (id: string, is_part_of?: unknown) => ({
+    id: `eli/dl/doc/${id}`,
+    ...(is_part_of !== undefined && { is_part_of }),
+  });
+
+  it.each([
+    ['no published relation', {}, [], []],
+    [
+      'a joint debate: two minutes items and one transcript item (MTG-PL-2026-04-28-OTH-2017073824349)',
+      {
+        inverse_consists_of: [`eli/dl/event/${item11}`, `eli/dl/event/${item12}`],
+        recorded_in_a_realization_of: [recording('REC-1', `eli/dl/doc/${transcript}`)],
+      },
+      [item11, item12],
+      [transcript],
+    ],
+    [
+      'a chair row: the sitting, then its minutes item, in published order',
+      {
+        inverse_consists_of: [
+          'eli/dl/event/MTG-PL-2025-02-13',
+          'eli/dl/event/MTG-PL-2025-02-13-PVCRE-ITM-6-5',
+        ],
+        recorded_in_a_realization_of: recording('REC-1', 'eli/dl/doc/CRE-10-2025-02-13-ITM-006-05'),
+      },
+      ['MTG-PL-2025-02-13', 'MTG-PL-2025-02-13-PVCRE-ITM-6-5'],
+      ['CRE-10-2025-02-13-ITM-006-05'],
+    ],
+    [
+      'events in reverse code-unit order, kept as published',
+      { inverse_consists_of: [`eli/dl/event/${item12}`, { id: `eli/dl/event/${item11}` }] },
+      [item12, item11],
+      [],
+    ],
+    [
+      'recordings sharing a parent, a second parent, a bare recording and one without a parent',
+      {
+        recorded_in_a_realization_of: [
+          recording('REC-1', 'eli/dl/doc/ITEM-2'),
+          recording('REC-2', [{ id: 'eli/dl/doc/ITEM-1' }, 'eli/dl/doc/ITEM-2']),
+          recording('REC-3', 'eli/dl/doc/ITEM-2'),
+          'eli/dl/doc/REC-4',
+          recording('REC-5'),
+        ],
+      },
+      [],
+      ['ITEM-2', 'ITEM-1'],
+    ],
+  ])('reads %s on metadata and text rows', (_case, fields, events, documents) => {
+    const notices: string[] = [];
+    for (const row of read(fields, notices)) {
+      expect(row.parent_event_ids).toEqual(events);
+      expect(row.parent_document_ids).toEqual(documents);
+    }
+    expect(notices).toEqual([]);
+  });
+
+  it('places both arrays after document_ids and leaves every other field as the relations-free record reads', () => {
+    const withoutParents = ({
+      parent_event_ids: _events,
+      parent_document_ids: _documents,
+      ...rest
+    }: ReturnType<typeof normalizeSpeech>) => rest;
+    const [linked, unlinked] = [`eli/dl/doc/${transcript}`, undefined].map((parent) =>
+      normalizeSpeech(
+        speechSchema.parse({
+          id: 'eli/dl/event/SPEECH-1',
+          ...(parent && { inverse_consists_of: [`eli/dl/event/${item11}`] }),
+          recorded_in_a_realization_of: [recording('REC-1', parent)],
+        }),
+        'en',
+        [],
+      ),
+    );
+    if (!linked || !unlinked) throw new Error('Both speeches normalize');
+    expect(Object.keys(linked)).toEqual([
+      'speech_id',
+      'participants',
+      'document_ids',
+      'parent_event_ids',
+      'parent_document_ids',
+      'original_languages',
+      'source_url',
+    ]);
+    expect(linked).toMatchObject({ parent_event_ids: [item11], parent_document_ids: [transcript] });
+    expect(withoutParents(linked)).toEqual(withoutParents(unlinked));
+  });
+
+  it('omits malformed parent references with a notice naming each value and the speech', () => {
+    const notices: string[] = [];
+    for (const row of read(
+      {
+        inverse_consists_of: ['eli/dl/event/', `eli/dl/event/${item11}`],
+        recorded_in_a_realization_of: [
+          recording('REC-1', 'eli/dl/doc/bad id'),
+          recording('REC-2', `eli/dl/doc/${transcript}`),
+        ],
+      },
+      notices,
+    )) {
+      expect(row.parent_event_ids).toEqual([item11]);
+      expect(row.parent_document_ids).toEqual([transcript]);
+    }
+    expect([...new Set(notices)]).toEqual([
+      'Parliament published a malformed activity reference "eli/dl/event/" on SPEECH-1; the reference was omitted.',
+      'Parliament published a malformed document reference "eli/dl/doc/bad id" on SPEECH-1; the reference was omitted.',
+    ]);
   });
 });

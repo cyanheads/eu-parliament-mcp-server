@@ -30,7 +30,7 @@ const procedureSchema = z
 export const listProceduresTool = tool('euparl_list_procedures', {
   title: 'List parliamentary procedures',
   description:
-    'List procedure references by procedure type; euparl_get_procedure reads a returned procedure_id for title, stage and participants. euparl_list_reference topic procedure_types lists process_type codes. There is no keyword, year, committee or stage filter. With process_type, every procedure of that type is listed in procedure_id order; continue with page.next_offset, passing page.snapshot to detect a changed set. Without it, only the first 10000 results are reachable and Parliament serves pages from two orderings, so pages can repeat or omit procedures; set process_type for a complete walk.',
+    'List procedure references by procedure type; euparl_get_procedure reads a returned procedure_id for title, stage and participants. euparl_list_reference topic procedure_types lists process_type codes. There is no keyword, year, committee or stage filter. With process_type, every procedure of that type is listed in procedure_id order; continue with page.next_offset, passing page.snapshot to detect a changed set. Without it, only the first 10000 results are reachable and Parliament serves pages from two orderings, so pages can repeat or omit procedures; one call with limit 10000 at offset 0 reads those 10000 from one ordering. Set process_type for a complete walk.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({

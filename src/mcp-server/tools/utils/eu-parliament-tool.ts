@@ -85,6 +85,15 @@ export const activityTypeValuesSchema = z
   .optional()
   .describe('Several activity types, sorted; activity_type is then absent.');
 /**
+ * A participation's roles when it publishes several, the scalar `role` then absent: sorted, since
+ * no one role stands for the participation and the published order carries no meaning.
+ */
+export const roleValuesSchema = z
+  .array(z.string().describe('Role.'))
+  .min(2)
+  .optional()
+  .describe('Several roles, sorted; role is then absent.');
+/**
  * Published file link with unmodified optional metadata. Several issue dates or sizes published for
  * one language and format (one manifestation) name no file, so each of its links carries the list.
  */

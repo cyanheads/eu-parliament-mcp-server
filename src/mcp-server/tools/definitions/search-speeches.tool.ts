@@ -14,6 +14,7 @@ import {
   optionalString,
   pageSchema,
   pagingInputFields,
+  roleValuesSchema,
   serviceInput,
 } from '@/mcp-server/tools/utils/eu-parliament-tool.js';
 import { pageCaps } from '@/services/eu-parliament/eu-parliament-normalization.js';
@@ -40,6 +41,7 @@ const speechSchema = z
               .array(z.string().describe('Person ID for euparl_get_mep.'))
               .describe('Person participants of this participation.'),
             role: z.string().optional().describe('Published participation role.'),
+            role_values: roleValuesSchema,
           })
           .strict()
           .describe('One participation.'),
@@ -47,8 +49,16 @@ const speechSchema = z
       .describe('Published participations, in order.'),
     document_ids: z
       .array(z.string().describe('Recording document ID.'))
+      .describe('Recording documents; read with euparl_search_documents mode get.'),
+    parent_event_ids: z
+      .array(z.string().describe('Event ID.'))
       .describe(
-        'Recording documents; read with euparl_search_documents mode get, then parent_document_ids if needed.',
+        'Parent minutes items (euparl_get_procedure event ids, not vote_item_id values); chair rows add the sitting. Published order; empty when unpublished.',
+      ),
+    parent_document_ids: z
+      .array(z.string().describe('Document ID.'))
+      .describe(
+        'Transcript items of the recording documents, deduplicated, in published order; empty when unpublished.',
       ),
     original_languages: z
       .array(z.string().describe('ISO 639-1 code, or an unlisted authority code verbatim.'))
@@ -80,7 +90,7 @@ const speechSchema = z
 /** Find ninth- and tenth-term speech activities and follow published document IDs. */
 export const searchSpeechesTool = tool('euparl_search_speeches', {
   title: 'Search parliamentary speeches',
-  description: `Search term 9 or 10 speech activities (default 10), or read one with mode get and speech_id. Text and title search return metadata. Set include_text to add published text, speaker and xml:lang tags in the selected language, at most ${pageCaps.text_speeches.maximum} search rows per call. Filter by original_language; rows list original_languages. Follow document_ids with euparl_search_documents mode get, then parent_document_ids, to source files. euparl_list_reference topic activity_types lists activity_type codes. Keyword searches default to relevance and can repeat or omit rows across pages. With order sorted or without keywords, rows sort by sitting date and numbering, at most ${pageCaps.speeches.maximum} per call. Continue with page.next_offset within the first 10000 matches, then narrow the filters.`,
+  description: `Search term 9 or 10 speech activities (default 10), or read one with mode get and speech_id. Text and title search return metadata. Set include_text to add published text, speaker and xml:lang tags in the selected language, at most ${pageCaps.text_speeches.maximum} search rows per call. Filter by original_language; rows list original_languages. parent_event_ids match euparl_get_procedure events. Follow parent_document_ids with euparl_search_documents mode get, then its parent_document_ids, to source files. euparl_list_reference topic activity_types lists activity_type codes. Keyword searches default to relevance and can repeat or omit rows across pages. With order sorted or without keywords, rows sort by sitting date and numbering, at most ${pageCaps.speeches.maximum} per call. Continue with page.next_offset within the first 10000 matches, then narrow the filters.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z
     .object({

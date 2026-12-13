@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { getPlenaryVotesTool } from '../../src/mcp-server/tools/definitions/get-plenary-votes.tool.js';
 import { getProcedureTool } from '../../src/mcp-server/tools/definitions/get-procedure.tool.js';
 import { listQuestionsTool } from '../../src/mcp-server/tools/definitions/list-questions.tool.js';
+import { searchSpeechesTool } from '../../src/mcp-server/tools/definitions/search-speeches.tool.js';
 import {
   contractText,
   expectSuccessTwin,
@@ -103,6 +104,36 @@ it('omits an unresolvable answer row from each published shape and keeps valid a
     },
   });
   expect(String(result.notice).match(/"eli\/dl\/doc\/" on E-10-2025-000003/g)).toHaveLength(1);
+});
+
+it('omits malformed speech parent references, naming each value and the speech on both surfaces', async () => {
+  installToolHttp(() =>
+    envelopeResponse([
+      {
+        id: 'eli/dl/event/SPEECH-1',
+        inverse_consists_of: ['eli/dl/event/'],
+        recorded_in_a_realization_of: [
+          { id: 'eli/dl/doc/REC-1', is_part_of: 'eli/dl/doc/bad id' },
+          { id: 'eli/dl/doc/REC-2', is_part_of: 'eli/dl/doc/ITEM-1' },
+          { id: 'eli/dl/doc/REC-3', is_part_of: 'eli/dl/doc/ITEM-1' },
+          'eli/dl/doc/REC-4',
+        ],
+      },
+    ]),
+  );
+  const wire = await runToolContract(searchSpeechesTool, { mode: 'get', speech_id: 'SPEECH-1' });
+  const result = expectSuccessTwin(wire);
+  expect(result).toMatchObject({
+    speech: {
+      document_ids: ['REC-1', 'REC-2', 'REC-3', 'REC-4'],
+      parent_event_ids: [],
+      parent_document_ids: ['ITEM-1'],
+    },
+  });
+  const notice =
+    'Parliament published a malformed activity reference "eli/dl/event/" on SPEECH-1; the reference was omitted. Parliament published a malformed document reference "eli/dl/doc/bad id" on SPEECH-1; the reference was omitted.';
+  expect(result.notice).toBe(notice);
+  expect(contractText(wire)).toContain(`notice: \` ${JSON.stringify(notice)} \``);
 });
 
 it('filters malformed voters consistently across lists, counts, positions and the roster breakdown', async () => {
