@@ -1,6 +1,6 @@
 # eu-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-12-10 14:01:00
+Generated on: 2026-12-13 19:58:54
 
 ```text
 eu-parliament-mcp-server/
@@ -231,6 +231,7 @@ eu-parliament-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
