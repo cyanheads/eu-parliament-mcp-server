@@ -1,6 +1,6 @@
 # eu-parliament-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 19:58:54
+Generated on: 2026-12-28 22:46:23
 
 ```text
 eu-parliament-mcp-server/
@@ -134,7 +134,6 @@ eu-parliament-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
