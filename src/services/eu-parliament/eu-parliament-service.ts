@@ -49,6 +49,7 @@ import {
   normalizeDeclarationRow,
   normalizeDocument,
   normalizeDocumentSummary,
+  normalizeLabel,
   normalizeMep,
   normalizeName,
   normalizeProcedure,
@@ -269,14 +270,6 @@ function localPaging(input: Paging): void {
       'Pass the previous page.snapshot with the same filters, or restart at offset 0 without snapshot.',
     );
 }
-/** Literal label selection folds case, Unicode dash punctuation and repeated whitespace. */
-function normalizeLabel(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[\p{Dash_Punctuation}\u2212]/gu, '-')
-    .replace(/\s+/gu, ' ')
-    .trim();
-}
 /** A missing label never matches a normalized `label_contains` query. */
 function labelMatches(label: LocalizedText | undefined, query: string): boolean {
   return label !== undefined && normalizeLabel(label.value).includes(query);
@@ -320,16 +313,25 @@ function date(
     );
   return value;
 }
-function dates(input: { sitting_date?: string; sitting_date_end?: string }): void {
-  if (input.sitting_date) date(input.sitting_date, 'sitting_date');
-  if (input.sitting_date_end) {
-    date(input.sitting_date_end, 'sitting_date_end');
-    if (!input.sitting_date || input.sitting_date_end < input.sitting_date)
+function dates(input: { sitting_date?: string; sitting_date_end?: string }): {
+  sitting_date?: string;
+  sitting_date_end?: string;
+} {
+  const sitting_date = input.sitting_date?.trim() || undefined;
+  const sitting_date_end = input.sitting_date_end?.trim() || undefined;
+  if (sitting_date) date(sitting_date, 'sitting_date');
+  if (sitting_date_end) {
+    date(sitting_date_end, 'sitting_date_end');
+    if (!sitting_date || sitting_date_end < sitting_date)
       invalidFilter(
-        `sitting_date_end ${JSON.stringify(input.sitting_date_end)} needs a sitting_date on or before it, but sitting_date ${input.sitting_date ? `is ${JSON.stringify(input.sitting_date)}` : 'was not supplied'}.`,
+        `sitting_date_end ${JSON.stringify(sitting_date_end)} needs a sitting_date on or before it, but sitting_date ${sitting_date ? `is ${JSON.stringify(sitting_date)}` : 'was not supplied'}.`,
         'Pass sitting_date with sitting_date_end, on or before it.',
       );
   }
+  return {
+    ...field('sitting_date', sitting_date),
+    ...field('sitting_date_end', sitting_date_end),
+  };
 }
 function scopePage(input: Paging, collection: PagedCollection, resultWindow?: number) {
   const language = normalizeCode(input.language, 'language') ?? 'en';
@@ -1206,7 +1208,7 @@ export class EuParliamentService {
         ? 'Narrow person_id, related_process_id, title, year, term, awareness_of_conflict, current_only, work_type, committee or capacity_role.'
         : 'Narrow text, title, year, term, work_type, sitting dates or related_process_id.';
     if (windowed) searchWindow(paging, `${narrowing} ${restartAfterNarrowing}`);
-    dates(input);
+    const { sitting_date, sitting_date_end } = dates(input);
     rejectMisplacedFilters(input, source);
     if (source === 'mep_declarations' && input.term !== undefined && meaningful(input.person_id))
       invalidFilter(
@@ -1259,8 +1261,8 @@ export class EuParliamentService {
       ...field('year', input.year),
       ...field('term', input.term),
       ...field('work_type', work_type),
-      ...field('sitting_date', input.sitting_date),
-      ...field('sitting_date_end', input.sitting_date_end),
+      ...field('sitting_date', sitting_date),
+      ...field('sitting_date_end', sitting_date_end),
       ...field('related_process_id', related_process_id),
       ...field('person_id', person_id),
       ...field('awareness_of_conflict', input.awareness_of_conflict),
@@ -1278,8 +1280,8 @@ export class EuParliamentService {
         text: input.text,
         title: input.title,
         'search-language': paging.language,
-        'sitting-date': input.sitting_date,
-        'sitting-date-end': input.sitting_date_end,
+        'sitting-date': sitting_date,
+        'sitting-date-end': sitting_date_end,
         'related-process-id': related_process_id,
         language: paging.language,
       }),
@@ -1583,7 +1585,7 @@ export class EuParliamentService {
     const narrowing =
       'Narrow text, title, person_id, original_language, activity_type or sitting dates.';
     searchWindow(paging, `${narrowing} ${restartAfterNarrowing}`);
-    dates(input);
+    const { sitting_date, sitting_date_end } = dates(input);
     const activity_type = normalizeCode(input.activity_type, 'activity_type');
     const original_language = normalizeCode(input.original_language, 'original_language');
     const person_id = input.person_id
@@ -1599,8 +1601,8 @@ export class EuParliamentService {
       'activity-type': activity_type,
       'search-language': paging.language,
       'parliamentary-term': term,
-      'sitting-date': input.sitting_date,
-      'sitting-date-end': input.sitting_date_end,
+      'sitting-date': sitting_date,
+      'sitting-date-end': sitting_date_end,
       ...textQuery,
     };
     const response = relevance
@@ -1623,7 +1625,7 @@ export class EuParliamentService {
         emptyNotice(
           paging.offset,
           'speeches',
-          `No speech records matched in term ${term}${input.term === undefined ? ' (the default)' : ''}.${keywordLanguage(keywords, paging.language)} Term 9 ran 2019-07-02 to 2024-07-15 and term 10 began 2024-07-16; ${input.sitting_date === undefined ? 'pass term to search the other term' : 'pass the term containing sitting_date'}. Speech records do not cover every date of a term; euparl_list_reference topic coverage gives the dates they cover. Otherwise broaden sitting_date or remove person_id; call euparl_list_reference with topic activity_types.`,
+          `No speech records matched in term ${term}${input.term === undefined ? ' (the default)' : ''}.${keywordLanguage(keywords, paging.language)} Term 9 ran 2019-07-02 to 2024-07-15 and term 10 began 2024-07-16; ${sitting_date === undefined ? 'pass term to search the other term' : 'pass the term containing sitting_date'}. Speech records do not cover every date of a term; euparl_list_reference topic coverage gives the dates they cover. Otherwise broaden sitting_date or remove person_id; call euparl_list_reference with topic activity_types.`,
         ),
       );
     const paged = searchPage(items.length, paging, response.total, notices, narrowing);
@@ -1639,8 +1641,8 @@ export class EuParliamentService {
         ...field('person_id', person_id),
         ...field('original_language', original_language),
         ...field('activity_type', activity_type),
-        ...field('sitting_date', input.sitting_date),
-        ...field('sitting_date_end', input.sitting_date_end),
+        ...field('sitting_date', sitting_date),
+        ...field('sitting_date_end', sitting_date_end),
         ...(text && { include_text: true }),
       },
       notices,
@@ -1854,7 +1856,7 @@ export class EuParliamentService {
     const notices = noticesFor(input, paging, 'meps');
     localPaging(input);
     const today = this.utcToday();
-    const mandate_date = input.mandate_date?.trim() ? input.mandate_date : undefined;
+    const mandate_date = input.mandate_date?.trim() || undefined;
     if (mandate_date !== undefined) {
       if (input.term !== undefined)
         invalidMode(
@@ -2150,9 +2152,15 @@ export class EuParliamentService {
         'mep_id is supported only in decisions and decision modes.',
         'Remove mep_id, or use mode decisions or decision for member positions.',
       );
-    const label_contains = input.label_contains?.trim()
-      ? normalizeLabel(input.label_contains)
-      : undefined;
+    let label_contains: string | undefined;
+    if (input.label_contains?.trim()) {
+      label_contains = normalizeLabel(input.label_contains);
+      if (!label_contains)
+        invalidFilter(
+          `label_contains ${JSON.stringify(input.label_contains)} is empty after case, diacritic, and whitespace normalization.`,
+          'Include at least one non-combining character in label_contains, or omit label_contains to list every item.',
+        );
+    }
     // Decision relations name B- motions only, so a B citation selects its B- identifier.
     const document_id = input.document_id?.trim()
       ? documentInputIds(input.document_id)[0]
@@ -2380,11 +2388,19 @@ export class EuParliamentService {
           : related.filter((decision) => labelMatches(decision.label, label_contains));
       const page = localPage(selected, paging, filters);
       if (!page.total) {
-        if (label_contains !== undefined && related.length)
+        if (label_contains !== undefined && related.length) {
+          const scope =
+            document_id !== undefined && vote_item_id !== undefined
+              ? 'within the selected document and vote-item filters'
+              : document_id !== undefined
+                ? 'within the selected document filter'
+                : vote_item_id !== undefined
+                  ? 'within the selected vote-item filter'
+                  : 'in this sitting';
           notices.push(
-            `No published decision label matched label_contains within the selected document and vote-item filters. Remove or change label_contains (in decision labels ${labelCitation}; a label without the report citation can carry words of the vote item's title from mode vote_items instead, matched with language set to the title's language); matching text does not establish a final vote.`,
+            `No published decision label matched label_contains ${scope}. Remove or change label_contains (in decision labels ${labelCitation}; a label without the report citation can carry words of the vote item's title from mode vote_items instead, matched with language set to the title's language); matching text does not establish a final vote.`,
           );
-        else notices.push(decisionsUnmatched(decisions, sittingDate, document_id, vote_item_id));
+        } else notices.push(decisionsUnmatched(decisions, sittingDate, document_id, vote_item_id));
       } else if (document_id !== undefined && vote_item_id === undefined) {
         const steering = voteItemSteering(decisions, selected);
         if (steering) notices.push(steering);

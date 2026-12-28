@@ -214,6 +214,63 @@ describe('euparl_search_documents contract', () => {
     expect(query.has('view')).toBe(false);
   });
 
+  it('trims surrounding whitespace on sitting_date and sitting_date_end and still rejects invalid, inverted, or misplaced padded dates', async () => {
+    const fetcher = installToolHttp(() => envelopeResponse([]));
+    const data = expectSuccessTwin(
+      await runToolContract(searchDocumentsTool, {
+        sitting_date: ' 2024-03-13 ',
+        sitting_date_end: '\t2024-03-14\n',
+        limit: 2,
+      }),
+    );
+    expect(data.appliedFilters).toMatchObject({
+      sitting_date: '2024-03-13',
+      sitting_date_end: '2024-03-14',
+    });
+    expect(
+      Object.fromEntries(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams),
+    ).toMatchObject({
+      'sitting-date': '2024-03-13',
+      'sitting-date-end': '2024-03-14',
+    });
+    const invalidFetcher = installToolHttp(() => envelopeResponse([]));
+    for (const [input, reason, hint] of [
+      [
+        { sitting_date: ' 2024-02-30 ' },
+        'invalid_filter',
+        'Pass an existing calendar day as YYYY-MM-DD.',
+      ],
+      [
+        { sitting_date: '2024- 03-13' },
+        'invalid_filter',
+        'Pass an existing calendar day as YYYY-MM-DD.',
+      ],
+      [
+        { sitting_date: ' 2024-03-14 ', sitting_date_end: ' 2024-03-13 ' },
+        'invalid_filter',
+        'Pass sitting_date with sitting_date_end, on or before it.',
+      ],
+      [
+        { source: 'committee', sitting_date: ' 2024-03-13 ' },
+        'invalid_filter',
+        'Use source adopted_texts for text, title, sitting_date, sitting_date_end or related_process_id, or remove those filters.',
+      ],
+      [
+        { mode: 'get', document_id: 'TA-9-2024-0138', sitting_date: ' 2024-03-13 ' },
+        'invalid_mode_fields',
+        'Remove sitting_date, or select a mode that accepts sitting_date.',
+      ],
+    ] as const) {
+      expectErrorTwin(
+        await runToolContract(searchDocumentsTool, input),
+        reason,
+        hint,
+        JsonRpcErrorCode.ValidationError,
+      );
+    }
+    expect(invalidFetcher).not.toHaveBeenCalled();
+  });
+
   it('renders adopted-text titles, dates and procedure_ids on both surfaces and counts untitled rows', async () => {
     installToolHttp(() =>
       envelopeResponse([

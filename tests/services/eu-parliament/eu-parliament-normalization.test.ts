@@ -18,6 +18,7 @@ import {
   normalizeDecisionSummary,
   normalizeDeclarationRow,
   normalizeDocument,
+  normalizeLabel,
   normalizeName,
   normalizeProcedure,
   normalizeQuestion,
@@ -995,6 +996,30 @@ describe('Parliament normalization', () => {
     expect(normalizeName('Élodie DEMO')).toBe('elodie demo');
     expect(normalizeName('Alex-Example')).toBe('alex example');
     expect(normalizeName('ŁØ ĐÐ ẞß ÆŒ ÞıĦ Δήμητρα')).toBe('lo dd ssss aeoe thih δημητρα');
+    expect(normalizeName('№ 1')).toBe('no 1');
+  });
+  it('folds diacritics, stroke letters, quotes, dashes, and whitespace in label matching while keeping punctuation literal', () => {
+    expect(normalizeLabel('César Luena')).toBe('cesar luena');
+    expect(normalizeLabel('Dragoş Tudorache')).toBe('dragos tudorache');
+    expect(normalizeLabel('Dragoș Tudorache')).toBe('dragos tudorache');
+    expect(normalizeLabel('Kosma Złotowski')).toBe('kosma zlotowski');
+    expect(normalizeLabel('ŁØ ĐÐ ẞß ÆŒ ÞıĦ İ')).toBe('lo dd ssss aeoe thih i');
+    expect(normalizeLabel("Création de l'organisme européen chargé des questions d’éthique")).toBe(
+      "creation de l'organisme europeen charge des questions d'ethique",
+    );
+    expect(normalizeLabel('‘a’ ‚b‛ cʼd “e” „f‟')).toBe("'a' 'b' c'd \"e\" \"f\"");
+    expect(normalizeLabel('  A9–0116/2022   —  § 25/2  « Union » ')).toBe(
+      'a9-0116/2022 - § 25/2 « union »',
+    );
+    expect(normalizeLabel('\u0301 \u0308')).toBe('');
+    expect(normalizeLabel('´')).toBe('');
+  });
+  it.each([
+    ['long accented ASCII run', (n: number) => 'César—Łø '.repeat(n / 9)],
+    ['one long line ending in a break', (n: number) => `${'d’éthique '.repeat(n / 10)}\ny`],
+    ['breaks throughout', (n: number) => '  \r\n'.repeat(n / 4)],
+  ])('normalizing a label of %s stays linear', { timeout: 0 }, (_, shape) => {
+    expectLinearCpu(normalizeLabel, shape);
   });
 });
 

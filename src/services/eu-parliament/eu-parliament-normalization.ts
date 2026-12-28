@@ -1427,7 +1427,8 @@ function memberPositions(
           : ('partial' as const),
   };
 }
-const rosterNameFolds = Object.entries({
+/** Non-decomposing Latin letters folded to common ASCII spellings in name and label matching. */
+export const rosterNameFolds = Object.entries({
   ł: 'l',
   ø: 'o',
   đ: 'd',
@@ -1440,11 +1441,30 @@ const rosterNameFolds = Object.entries({
   ħ: 'h',
 });
 
+/** NFKD decomposition, combining-mark removal, lowercasing, and non-decomposing Latin folds. */
+function foldLatin(value: string): string {
+  let folded = value.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+  for (const [letter, spelling] of rosterNameFolds) folded = folded.replaceAll(letter, spelling);
+  return folded;
+}
+
 /** Normalize roster name tokens, including common ASCII spellings of letters that survive NFKD. */
 export function normalizeName(value: string): string {
-  let name = value.toLowerCase().normalize('NFKD').replace(/\p{M}/gu, '');
-  for (const [letter, spelling] of rosterNameFolds) name = name.replaceAll(letter, spelling);
-  return name.replace(/[^\p{L}\p{N}\s]/gu, ' ');
+  return foldLatin(value).replace(/[^\p{L}\p{N}\s]/gu, ' ');
+}
+
+/**
+ * Literal label selection folds case, diacritics, non-decomposing Latin letters, typographic
+ * apostrophes/quotes, Unicode dash punctuation and repeated whitespace while keeping punctuation
+ * and digits literal.
+ */
+export function normalizeLabel(value: string): string {
+  return foldLatin(value)
+    .replace(/[\u2018-\u201B\u02BC]/g, "'")
+    .replace(/[\u201C-\u201F]/g, '"')
+    .replace(/[\p{Dash_Punctuation}\u2212]/gu, '-')
+    .replace(/\s+/gu, ' ')
+    .trim();
 }
 /** Results Parliament exposes to one speech, adopted-text, MEP declaration or unfiltered procedure search. */
 export const searchResultWindow = 10_000;

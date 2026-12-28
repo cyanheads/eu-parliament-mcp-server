@@ -3039,12 +3039,16 @@ describe('euparl_get_plenary_votes part-of and vote-item relations', () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
   });
   it.each([
-    { document_id: 'A-1' },
-    { vote_item_id: 'MTG-PL-2025-01-15-VOT-ITM-1' },
-    { document_id: 'A-1', vote_item_id: 'MTG-PL-2025-01-15-VOT-ITM-1' },
+    [{}, 'in this sitting'],
+    [{ document_id: 'A-1' }, 'within the selected document filter'],
+    [{ vote_item_id: 'MTG-PL-2025-01-15-VOT-ITM-1' }, 'within the selected vote-item filter'],
+    [
+      { document_id: 'A-1', vote_item_id: 'MTG-PL-2025-01-15-VOT-ITM-1' },
+      'within the selected document and vote-item filters',
+    ],
   ])(
-    'names the label filter when relations matched but the label excluded them %j',
-    async (filters) => {
+    'names only the supplied scope when relations matched but the label excluded them %j',
+    async (filters, scope) => {
       installToolHttp(() =>
         envelopeResponse([
           {
@@ -3065,9 +3069,112 @@ describe('euparl_get_plenary_votes part-of and vote-item relations', () => {
       expect(data).toMatchObject({
         decisions: [],
         totalCount: 0,
-        notice:
-          "No published decision label matched label_contains within the selected document and vote-item filters. Remove or change label_contains (in decision labels a document_ids entry is cited with its prefix and term joined and the year after the number, so A-9-2022-0116 is A9-0116/2022 and the joint motion RC-9-2022-0257 is RC-B9-0257/2022; a label without the report citation can carry words of the vote item's title from mode vote_items instead, matched with language set to the title's language); matching text does not establish a final vote.",
+        notice: `No published decision label matched label_contains ${scope}. Remove or change label_contains (in decision labels a document_ids entry is cited with its prefix and term joined and the year after the number, so A-9-2022-0116 is A9-0116/2022 and the joint motion RC-9-2022-0257 is RC-B9-0257/2022; a label without the report citation can carry words of the vote item's title from mode vote_items instead, matched with language set to the title's language); matching text does not establish a final vote.`,
       });
+    },
+  );
+  it('folds diacritics, non-decomposing Latin letters, and typographic quotes in decision labels while keeping punctuation literal', async () => {
+    const records = [
+      {
+        ...decisionRecord,
+        activity_id: 'MTG-PL-2023-07-12-DEC-1',
+        activity_label: { en: 'A9-0220/2023 - César Luena - Commission proposal' },
+      },
+      {
+        ...decisionRecord,
+        activity_id: 'MTG-PL-2024-03-13-DEC-2',
+        activity_label: {
+          en: 'A9-0188/2023 - Brando Benifei, Dragoş Tudorache - Provisional agreement',
+        },
+      },
+      {
+        ...decisionRecord,
+        activity_id: 'MTG-PL-2024-04-24-DEC-3',
+        activity_label: { en: 'A9-0164/2024 - Kosma Złotowski - Am 12' },
+      },
+      {
+        ...decisionRecord,
+        activity_id: 'MTG-PL-2024-04-24-DEC-4',
+        activity_label: {
+          en: 'A9-0116/2022 - “Europe’s” § 25/2 — « Union » & lʼaccord',
+        },
+      },
+    ];
+    installToolHttp(() => envelopeResponse(records));
+    for (const [asciiQuery, publishedQuery, expectedId, expectedLabel] of [
+      ['Cesar Luena', 'César Luena', 'MTG-PL-2023-07-12-DEC-1', records[0]!.activity_label.en],
+      [
+        'Dragos Tudorache',
+        'Dragoş Tudorache',
+        'MTG-PL-2024-03-13-DEC-2',
+        records[1]!.activity_label.en,
+      ],
+      ['Zlotowski', 'Złotowski', 'MTG-PL-2024-04-24-DEC-3', records[2]!.activity_label.en],
+      [
+        '"Europe\'s" § 25/2 - « Union » & l\'accord',
+        '“Europe’s” § 25/2 — « Union » & lʼaccord',
+        'MTG-PL-2024-04-24-DEC-4',
+        records[3]!.activity_label.en,
+      ],
+    ] as const) {
+      const ascii = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, {
+          sitting_id: '2024-04-24',
+          label_contains: asciiQuery,
+        }),
+      );
+      const published = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, {
+          sitting_id: '2024-04-24',
+          label_contains: publishedQuery,
+        }),
+      );
+      expect(ascii.decisions).toEqual([
+        expect.objectContaining({
+          decision_id: expectedId,
+          label: { value: expectedLabel, language: 'en' },
+        }),
+      ]);
+      expect(published.decisions).toEqual(ascii.decisions);
+      expect(ascii.appliedFilters).toEqual(published.appliedFilters);
+      expect((ascii.page as { snapshot?: string }).snapshot).toBe(
+        (published.page as { snapshot?: string }).snapshot,
+      );
+    }
+    // Punctuation, digits, slashes, and guillemets remain literal.
+    for (const nonMatch of ['A9 0116 2022', '" Union "']) {
+      const miss = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, {
+          sitting_id: '2024-04-24',
+          label_contains: nonMatch,
+        }),
+      );
+      expect(miss).toMatchObject({ decisions: [], totalCount: 0 });
+    }
+  });
+  it.each([
+    ['decisions', '\u0301'],
+    ['decisions', '\u0301 \u0308'],
+    ['decisions', '´'],
+    ['vote_items', '\u0301'],
+    ['vote_items', '´'],
+  ] as const)(
+    'rejects %s label_contains %j that folds to empty with invalid_filter before HTTP',
+    async (mode, label_contains) => {
+      const fetcher = installToolHttp(() => envelopeResponse([]));
+      const result = await runToolContract(getPlenaryVotesTool, {
+        mode,
+        sitting_id: '2025-01-15',
+        label_contains,
+      });
+      expectErrorTwin(
+        result,
+        'invalid_filter',
+        'Include at least one non-combining character in label_contains, or omit label_contains to list every item.',
+        JsonRpcErrorCode.ValidationError,
+      );
+      expect(contractText(result)).toContain(`label_contains ${JSON.stringify(label_contains)}`);
+      expect(fetcher).not.toHaveBeenCalled();
     },
   );
   it('routes a citation no decision label carries to the vote item title words in their language', async () => {
@@ -3092,7 +3199,7 @@ describe('euparl_get_plenary_votes part-of and vote-item relations', () => {
     );
     expect(cited).toMatchObject({ decisions: [], totalCount: 0 });
     expect(cited.notice).toBe(
-      "No published decision label matched label_contains within the selected document and vote-item filters. Remove or change label_contains (in decision labels a document_ids entry is cited with its prefix and term joined and the year after the number, so A-9-2022-0116 is A9-0116/2022 and the joint motion RC-9-2022-0257 is RC-B9-0257/2022; a label without the report citation can carry words of the vote item's title from mode vote_items instead, matched with language set to the title's language); matching text does not establish a final vote.",
+      "No published decision label matched label_contains in this sitting. Remove or change label_contains (in decision labels a document_ids entry is cited with its prefix and term joined and the year after the number, so A-9-2022-0116 is A9-0116/2022 and the joint motion RC-9-2022-0257 is RC-B9-0257/2022; a label without the report citation can carry words of the vote item's title from mode vote_items instead, matched with language set to the title's language); matching text does not establish a final vote.",
     );
     const titled = expectSuccessTwin(
       await runToolContract(getPlenaryVotesTool, {
@@ -4284,6 +4391,38 @@ describe('euparl_get_plenary_votes vote items', () => {
       expect(data.totalCount).toBe(expected.length);
     },
   );
+
+  it('folds diacritics and typographic apostrophes in vote_items label_contains while preserving published titles', async () => {
+    const frenchTitle = "Création de l'organisme européen chargé des questions d’éthique";
+    const voteItem = {
+      id: 'eli/dl/event/MTG-PL-2023-07-12-VOT-ITM-1',
+      activity_id: 'MTG-PL-2023-07-12-VOT-ITM-1',
+      had_activity_type: 'def/ep-activities/PLENARY_VOTE_RESULTS',
+      activity_label: { fr: frenchTitle },
+      inverse_consists_of: {
+        id: 'eli/dl/event/MTG-PL-2023-07-12',
+        consists_of: ['eli/dl/event/MTG-PL-2023-07-12-VOT-ITM-1'],
+      },
+    };
+    installToolHttp(() => envelopeResponse([voteItem]));
+    for (const query of ["d'éthique", 'd’éthique', "d'ethique", 'Creation', 'l’organisme']) {
+      const data = expectSuccessTwin(
+        await runToolContract(getPlenaryVotesTool, {
+          mode: 'vote_items',
+          sitting_id: '2023-07-12',
+          language: 'fr',
+          label_contains: query,
+        }),
+      );
+      expect(data.vote_items).toEqual([
+        expect.objectContaining({
+          vote_item_id: 'MTG-PL-2023-07-12-VOT-ITM-1',
+          label: { value: frenchTitle, language: 'fr' },
+        }),
+      ]);
+      expect(data.totalCount).toBe(1);
+    }
+  });
 
   it('explains a vote-item title filter that matched nothing', async () => {
     installToolHttp(() => envelopeResponse(voteResults0313()));

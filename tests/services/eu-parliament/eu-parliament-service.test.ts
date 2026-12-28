@@ -3836,4 +3836,28 @@ describe('Parliament domain workflows', () => {
     ).rejects.toMatchObject({ data: { reason: 'invalid_filter' } });
     expect(fetcher).not.toHaveBeenCalled();
   });
+
+  it('treats whitespace-only sitting_date and sitting_date_end as unset at the service boundary', async () => {
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => envelopeResponse([]));
+    const service = makeService(fetcher);
+    const docs = await service.searchDocuments(
+      { sitting_date: '   ', sitting_date_end: '\t\n' },
+      context(),
+    );
+    expect(docs.enrichment.appliedFilters).not.toHaveProperty('sitting_date');
+    expect(docs.enrichment.appliedFilters).not.toHaveProperty('sitting_date_end');
+    const docsParams = new URL(String(fetcher.mock.calls[0]?.[0])).searchParams;
+    expect(docsParams.has('sitting-date')).toBe(false);
+    expect(docsParams.has('sitting-date-end')).toBe(false);
+    const speeches = await service.searchSpeeches(
+      { sitting_date: '   ', sitting_date_end: '\t' },
+      context(),
+    );
+    expect(speeches.enrichment.appliedFilters).not.toHaveProperty('sitting_date');
+    expect(speeches.enrichment.appliedFilters).not.toHaveProperty('sitting_date_end');
+    expect(speeches.enrichment.notice).toContain('pass term to search the other term');
+    const speechParams = new URL(String(fetcher.mock.calls[1]?.[0])).searchParams;
+    expect(speechParams.has('sitting-date')).toBe(false);
+    expect(speechParams.has('sitting-date-end')).toBe(false);
+  });
 });

@@ -316,9 +316,64 @@ describe('euparl_search_meps contract', () => {
     expect(data).toMatchObject({ totalCount: 2 });
   });
 
+  it('trims surrounding whitespace on mandate_date before validation, query, echo, snapshot, and GUE/NGL routing', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-01T12:00:00Z'));
+    const fetcher = installToolHttp(() => envelopeResponse(maltaOn20240313.slice(0, 2)));
+    const plain = expectSuccessTwin(
+      await runToolContract(searchMepsTool, {
+        mandate_date: '2024-03-13',
+        country: 'MT',
+      }),
+    );
+    const padded = expectSuccessTwin(
+      await runToolContract(searchMepsTool, {
+        mandate_date: ' \t2024-03-13\n ',
+        country: 'MT',
+      }),
+    );
+    expect(padded).toEqual(plain);
+    expect(new URL(String(fetcher.mock.calls[1]?.[0])).searchParams.get('mandate-date')).toBe(
+      '2024-03-13',
+    );
+    const gue = expectSuccessTwin(
+      await runToolContract(searchMepsTool, {
+        mandate_date: ' 2020-12-18 ',
+        political_group: 'GUE/NGL',
+      }),
+    );
+    expect(gue.appliedFilters).toMatchObject({
+      scope: 'mandate_date',
+      mandate_date: '2020-12-18',
+      political_group: 'GUE-NGL',
+    });
+    expect(new URL(String(fetcher.mock.calls[2]?.[0])).searchParams.get('mandate-date')).toBe(
+      '2020-12-18',
+    );
+    const left = expectSuccessTwin(
+      await runToolContract(searchMepsTool, {
+        mandate_date: ' 2020-12-19 ',
+        political_group: 'GUE/NGL',
+      }),
+    );
+    expect(left.appliedFilters).toMatchObject({
+      scope: 'mandate_date',
+      mandate_date: '2020-12-19',
+      political_group: 'THE-LEFT',
+    });
+    expect(new URL(String(fetcher.mock.calls[3]?.[0])).searchParams.get('mandate-date')).toBe(
+      '2020-12-19',
+    );
+  });
+
   it.each([
     [
       { term: 10, mandate_date: '2024-03-13' },
+      'invalid_mode_fields',
+      'Supply term or mandate_date, not both: term selects a term roster, mandate_date the members seated on that date.',
+    ],
+    [
+      { term: 10, mandate_date: ' 2024-03-13 ' },
       'invalid_mode_fields',
       'Supply term or mandate_date, not both: term selects a term roster, mandate_date the members seated on that date.',
     ],
@@ -328,7 +383,22 @@ describe('euparl_search_meps contract', () => {
       'Use a mandate_date on or before 2026-11-01, or omit mandate_date for members in office today.',
     ],
     [
+      { mandate_date: ' 2026-11-02 ' },
+      'invalid_filter',
+      'Use a mandate_date on or before 2026-11-01, or omit mandate_date for members in office today.',
+    ],
+    [
       { mandate_date: '2024-02-30' },
+      'invalid_filter',
+      'Pass an existing calendar day as YYYY-MM-DD.',
+    ],
+    [
+      { mandate_date: ' 2024-02-30 ' },
+      'invalid_filter',
+      'Pass an existing calendar day as YYYY-MM-DD.',
+    ],
+    [
+      { mandate_date: '2024- 03-13' },
       'invalid_filter',
       'Pass an existing calendar day as YYYY-MM-DD.',
     ],

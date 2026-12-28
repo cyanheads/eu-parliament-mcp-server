@@ -273,6 +273,64 @@ describe('euparl_search_speeches contract', () => {
       'search-language': 'fr',
     });
   });
+  it('trims surrounding whitespace on sitting_date and sitting_date_end and still rejects invalid or inverted padded dates', async () => {
+    const fetcher = installToolHttp(() =>
+      envelopeResponse([{ ...speech, id: 'eli/dl/event/CRE-10-2025-02-13-S1' }]),
+    );
+    const data = expectSuccessTwin(
+      await runToolContract(searchSpeechesTool, {
+        sitting_date: ' 2025-02-13 ',
+        sitting_date_end: '\t2025-02-14\n',
+        limit: 2,
+      }),
+    );
+    expect(data.appliedFilters).toMatchObject({
+      sitting_date: '2025-02-13',
+      sitting_date_end: '2025-02-14',
+    });
+    expect(
+      Object.fromEntries(new URL(String(fetcher.mock.calls[0]?.[0])).searchParams),
+    ).toMatchObject({
+      'sitting-date': '2025-02-13',
+      'sitting-date-end': '2025-02-14',
+    });
+    const invalidFetcher = installToolHttp(() => envelopeResponse([]));
+    for (const [input, reason, hint] of [
+      [
+        { sitting_date: ' 2024-02-30 ' },
+        'invalid_filter',
+        'Pass an existing calendar day as YYYY-MM-DD.',
+      ],
+      [
+        { sitting_date: '2025- 02-13' },
+        'invalid_filter',
+        'Pass an existing calendar day as YYYY-MM-DD.',
+      ],
+      [
+        { sitting_date: ' 2025-02-14 ', sitting_date_end: ' 2025-02-13 ' },
+        'invalid_filter',
+        'Pass sitting_date with sitting_date_end, on or before it.',
+      ],
+      [
+        { sitting_date_end: ' 2025-02-14 ' },
+        'invalid_filter',
+        'Pass sitting_date with sitting_date_end, on or before it.',
+      ],
+      [
+        { mode: 'get', speech_id: 'CRE-10-2025-02-13-S1', sitting_date: ' 2025-02-13 ' },
+        'invalid_mode_fields',
+        'Remove sitting_date, or select a mode that accepts sitting_date.',
+      ],
+    ] as const) {
+      expectErrorTwin(
+        await runToolContract(searchSpeechesTool, input),
+        reason,
+        hint,
+        JsonRpcErrorCode.ValidationError,
+      );
+    }
+    expect(invalidFetcher).not.toHaveBeenCalled();
+  });
   it('keeps ninth-term detail free of an injected search term', async () => {
     const fetcher = installToolHttp(() => envelopeResponse([{ id: 'eli/dl/event/CRE-9-2024-S1' }]));
     expect(
