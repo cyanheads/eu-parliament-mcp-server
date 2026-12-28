@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.3.4](changelog/0.3.x/0.3.4.md) — 2026-12-28
+
+Plenary vote label_contains now folds diacritics, non-decomposing Latin letters, and typographic quotes, date filters trim surrounding whitespace across search tools, and the server adopts mcp-ts-core 0.13.29 on Bun 1.5.0.
+
 ## [0.3.3](changelog/0.3.x/0.3.3.md) — 2026-12-13
 
 Speech rows link to their parent debate events and transcript items, MEP declarations can be limited to current versions, unfiltered pages reach 10,000 rows, and procedures with multi-role participants read again.
