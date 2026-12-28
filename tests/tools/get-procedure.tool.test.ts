@@ -744,7 +744,7 @@ describe('euparl_get_procedure contract', () => {
       error: { data: { retry_after_ms: 1000, retryAfter: 1 } },
     });
     expect(contractText(result)).toContain(
-      '(reason upstream_rate_limited · retryable · retry after 1)',
+      '(reason upstream_rate_limited · retryable · retry after 1 s)',
     );
     expect(fetcher).toHaveBeenCalledTimes(3);
   });
